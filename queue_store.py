@@ -108,7 +108,7 @@ class Store:
 
     def check_recovery(self, j, ids, dates):
         events = self.sql.execute(
-            """SELECT status, unixepoch(at) FROM events
+            """SELECT status, CAST(strftime('%s', at) AS INTEGER) FROM events
                WHERE job=? AND status IN ('Uploading','Uncertain')
                ORDER BY rowid DESC LIMIT 2""",
             (j["id"],),

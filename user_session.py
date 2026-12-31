@@ -242,7 +242,7 @@ class UserSession:
                 update, _, _ = await asyncio.wait_for(
                     self.client.dispatcher.updates_queue.get(), remaining
                 )
-            except TimeoutError:
+            except (TimeoutError, asyncio.TimeoutError):
                 return
             if isinstance(update, raw.types.UpdateLoginToken):
                 return

@@ -877,7 +877,7 @@ async def main():
             async with operation_lock:
                 try:
                     await asyncio.wait_for(user_session.restore(), timeout=15)
-                except TimeoutError:
+                except (TimeoutError, asyncio.TimeoutError):
                     await user_session.close()
                     print("User session restore timed out; use /login", flush=True)
             try:
