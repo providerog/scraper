@@ -1,0 +1,916 @@
+import asyncio
+import base64
+import fcntl
+import io
+import logging
+import os
+import re
+import time
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+
+import qrcode
+from pyrogram import Client, enums, errors, filters, idle, types
+
+from mapping import Invalid, require
+from media_transfer import clear_interrupted_downloads
+from queue_store import ACTIVE, LINK, Store
+from user_session import UserSession
+from worker import Worker, summary
+
+IST = timezone(timedelta(hours=5, minutes=30))
+OWNER_ONLY_COMMANDS = {"/login", "/logout", "/admin", "/update"}
+
+
+def login_qr_image(token):
+    encoded = base64.urlsafe_b64encode(token).rstrip(b"=").decode("ascii")
+    image = qrcode.make(f"tg://login?token={encoded}")
+    output = io.BytesIO()
+    output.name = "telegram-login.png"
+    image.save(output, format="PNG")
+    output.seek(0)
+    return output
+
+
+BUTTON_COMMANDS = {
+    "▸ sᴇᴛᴛɪɴɢs": "/settings",
+    "▸ ǫᴜᴇᴜᴇ": "/queue",
+    "▸ ᴘʀᴇᴠɪᴇᴡ": "/preview",
+    "▸ ғɪʟᴇʙᴏᴛs": "/filebot list",
+    "◈ ʟᴏɢɪɴ": "/login",
+    "↻ ᴜᴘᴅᴀᴛᴇ": "/update",
+}
+
+
+def main_keyboard():
+    return types.ReplyKeyboardMarkup(
+        [
+            ["▸ sᴇᴛᴛɪɴɢs", "▸ ǫᴜᴇᴜᴇ"],
+            ["▸ ᴘʀᴇᴠɪᴇᴡ", "▸ ғɪʟᴇʙᴏᴛs"],
+            ["◈ ʟᴏɢɪɴ", "↻ ᴜᴘᴅᴀᴛᴇ"],
+        ],
+        resize_keyboard=True,
+    )
+
+
+def preview_keyboard(job):
+    return types.InlineKeyboardMarkup(
+        [
+            [types.InlineKeyboardButton("▸ ᴏᴘᴇɴ ʟɪɴᴋ", url=job["link"])],
+            [
+                types.InlineKeyboardButton(
+                    f"✓ ᴄᴏɴғɪʀᴍ #{job['id']}", callback_data=f"confirm:{job['id']}"
+                ),
+                types.InlineKeyboardButton(
+                    "✕ ᴄᴀɴᴄᴇʟ", callback_data=f"cancel:{job['id']}"
+                ),
+            ],
+        ]
+    )
+
+
+def queue_keyboard(paused):
+    toggle_label = "▸ ʀᴇsᴜᴍᴇ" if paused else "⏸ ᴘᴀᴜsᴇ"
+    toggle_data = "queue:resume" if paused else "queue:pause"
+    return types.InlineKeyboardMarkup(
+        [
+            [
+                types.InlineKeyboardButton(toggle_label, callback_data=toggle_data),
+                types.InlineKeyboardButton("↻ ʀᴇғʀᴇsʜ", callback_data="queue:refresh"),
+            ],
+            [
+                types.InlineKeyboardButton("◈ ᴄᴏᴍᴘʟᴇᴛᴇᴅ", callback_data="queue:done"),
+                types.InlineKeyboardButton("✕ ᴄʟᴏsᴇ", callback_data="ui:close"),
+            ],
+        ]
+    )
+
+
+def settings_keyboard():
+    return types.InlineKeyboardMarkup(
+        [
+            [
+                types.InlineKeyboardButton("▸ ғɪʟᴇʙᴏᴛs", callback_data="filebot:list"),
+                types.InlineKeyboardButton("▸ ᴘᴏsɪᴛɪᴏɴ", callback_data="position:toggle"),
+            ],
+            [
+                types.InlineKeyboardButton("◈ ᴀᴅᴍɪɴs", callback_data="admin:list"),
+                types.InlineKeyboardButton("↻ ʀᴇғʀᴇsʜ", callback_data="settings:refresh"),
+            ],
+            [types.InlineKeyboardButton("✕ ᴄʟᴏsᴇ", callback_data="ui:close")],
+        ]
+    )
+
+
+def update_keyboard(state=None):
+    second = (
+        types.InlineKeyboardButton("✕ ᴄᴀɴᴄᴇʟ", callback_data="update:cancel")
+        if state == "requested"
+        else types.InlineKeyboardButton("✕ ᴄʟᴏsᴇ", callback_data="ui:close")
+    )
+    return types.InlineKeyboardMarkup(
+        [[types.InlineKeyboardButton("↻ sᴛᴀᴛᴜs", callback_data="update:status"), second]]
+    )
+
+
+def markup_for_command(store, text):
+    args = text.split()
+    if not args:
+        return None
+    cmd = args[0].lower().split("@", 1)[0]
+    sub = args[1:]
+    if cmd in ("/settings", "/source", "/destination", "/position", "/admin"):
+        return settings_keyboard()
+    if cmd == "/queue" and (
+        not sub or sub in (["done"], ["pause"], ["resume"])
+    ):
+        return queue_keyboard(bool(store.get("paused")))
+    if cmd == "/update":
+        return update_keyboard(store.get("update", {}).get("state"))
+    if cmd == "/preview":
+        jobs = store.find(*ACTIVE)
+        if jobs and jobs[0]["status"] == "Link generated" and jobs[0].get("link"):
+            return preview_keyboard(jobs[0])
+    return None
+
+
+def get_admins(store):
+    raw = store.get("admins", [])
+    return sorted({int(x) for x in raw if isinstance(x, int) and x > 0})
+
+
+def is_authorized(store, cfg, user_id):
+    return bool(user_id) and (user_id == cfg.owner or user_id in get_admins(store))
+
+
+def source_ids_from_links(parts):
+    found = []
+    for token in parts:
+        match = LINK.fullmatch(token)
+        if not match:
+            return None
+        channel, _ = map(int, match.groups())
+        src = -1000000000000 - channel
+        if src not in found:
+            found.append(src)
+    return found
+
+
+def startup_message(client, store, cfg, user_session):
+    bot_name = f"@{client.me.username}" if getattr(client.me, "username", None) else "bot account"
+    now = datetime.now(IST).strftime("%d %b %Y, %H:%M:%S IST")
+    session_client = getattr(user_session, "client", None)
+    session_state = (
+        "Active"
+        if session_client and getattr(session_client, "is_initialized", False)
+        else "Offline"
+    )
+    active_count = len(store.find(*ACTIVE))
+    uncertain_count = len(store.find("Uncertain"))
+    queue_state = "Paused" if store.get("paused") else "Running"
+    selected = store.get("selected") or "not set"
+    admins_count = len(get_admins(store))
+    lines = [
+        f"Bot restarted and is now online ({bot_name}).",
+        f"Time: {now}",
+        f"User session: {session_state}",
+        f"Queue: {queue_state} ({active_count} active"
+        + (f", {uncertain_count} uncertain)" if uncertain_count else ")"),
+        f"Sources: {len(cfg.sources)} • Destination: {cfg.dest or 'not set'}",
+        f"Filebot: {selected if selected == 'not set' else '@' + selected} • Admins: {admins_count}",
+    ]
+    return "\n".join(lines)
+
+
+def settings():
+    require(
+        all(
+            os.environ.get(k, "").strip()
+            for k in ("API_ID", "API_HASH", "BOT_TOKEN", "OWNER_ID")
+        ),
+        "missing credentials",
+    )
+    bindings = {}
+    for row in os.environ.get("CORNING_BINDINGS", "").split(","):
+        row = row.strip()
+        if not row:
+            continue
+        name, uid, db = row.lower().lstrip("@").split(":")
+        require(
+            re.fullmatch(r"[a-z0-9_]{2,29}bot", name) and name not in bindings,
+            "invalid bot",
+        )
+        bindings[name] = [int(uid), int(db)]
+    sources = {
+        int(x.strip())
+        for x in os.environ.get("SOURCE_CHANNELS", "").split(",")
+        if x.strip()
+    }
+    raw_dest = os.environ.get("DESTINATION_CHANNEL", "").strip()
+    dest = int(raw_dest) if raw_dest else None
+    cfg = SimpleNamespace(
+        bindings=bindings,
+        sources=sources,
+        dest=dest,
+        position=os.getenv("LINK_POSITION", "after").strip() or "after",
+        owner=int(os.environ["OWNER_ID"].strip()),
+    )
+    validate_routes(cfg)
+    return cfg
+
+
+def validate_routes(cfg):
+    sources, dest, bindings, position = (
+        cfg.sources,
+        cfg.dest,
+        cfg.bindings,
+        cfg.position,
+    )
+    channels = [
+        *sources,
+        *([dest] if dest is not None else []),
+        *(db for uid, db in bindings.values()),
+    ]
+    require(
+        len(set(channels)) == len(channels) and all(x < -(10**12) for x in channels),
+        "channels must be distinct",
+    )
+    require(
+        len({uid for uid, db in bindings.values()}) == len(bindings), "duplicate bot id"
+    )
+    require(position in ("before", "after"), "invalid link position")
+
+
+def load_routes(store, cfg):
+    routes = store.get("routes")
+    if routes is not None:
+        cfg.sources = set(routes["sources"])
+        cfg.dest = routes["dest"]
+        cfg.bindings = routes["bindings"]
+        cfg.position = routes["position"]
+        validate_routes(cfg)
+
+
+def set_routes(store, cfg, **changes):
+    routes = {
+        "sources": sorted(cfg.sources),
+        "dest": cfg.dest,
+        "bindings": dict(cfg.bindings),
+        "position": cfg.position,
+    }
+    routes.update(changes)
+    candidate = SimpleNamespace(**routes)
+    validate_routes(candidate)
+    store.set("routes", routes)
+    load_routes(store, cfg)
+
+
+def command(store, cfg, text, resolved_bot=None, actor_id=None):
+    normalized = BUTTON_COMMANDS.get(text.strip(), text)
+    args = normalized.split()
+    require(args, "send private post links")
+    cmd = args.pop(0).lower().split("@", 1)[0]
+    if actor_id is not None and cmd in OWNER_ONLY_COMMANDS:
+        require(actor_id == cfg.owner, "owner only")
+    if cmd == "/start":
+        return (
+            "/login • /login qr • /logout • /settings • /source • /destination • "
+            "/position • /filebot • /queue • /preview • /admin • /update\n"
+            "Send private post links directly — source channels auto-fetch when accessible."
+        )
+    if cmd == "/admin":
+        admins = get_admins(store)
+        if not args or args == ["list"]:
+            listing = "\n".join(str(uid) for uid in admins) or "No extra admins"
+            return (
+                f"Owner: {cfg.owner}\nAdmins ({len(admins)}):\n{listing}\n"
+                "/admin add USER_ID\n/admin remove USER_ID\n/admin clear"
+            )
+        if args == ["clear"]:
+            store.set("admins", [])
+            return "All authorized admins removed."
+        require(
+            len(args) == 2
+            and args[0] in ("add", "remove")
+            and re.fullmatch(r"[1-9][0-9]{0,14}", args[1]),
+            "Use /admin add|remove USER_ID, /admin list, or /admin clear",
+        )
+        uid = int(args[1])
+        require(uid != cfg.owner, "owner is already authorized")
+        if args[0] == "add":
+            require(uid not in admins, "user is already an admin")
+            admins.append(uid)
+            store.set("admins", sorted(admins))
+            return f"Authorized admin added: {uid}"
+        require(uid in admins, "unknown admin")
+        admins.remove(uid)
+        store.set("admins", sorted(admins))
+        return f"Admin removed: {uid}"
+    if cmd == "/settings":
+        return (
+            f"Sources: {', '.join(map(str, sorted(cfg.sources))) or 'not set'}\n"
+            f"Destination: {cfg.dest or 'not set'}\nPosition: {cfg.position}\n"
+            f"Admins: {len(get_admins(store))}\n"
+            + command(store, cfg, "/filebot list")
+            + "\n/source add|remove -100CHANNEL_ID (or just send a post link)"
+            "\n/destination set -100CHANNEL_ID"
+            "\n/filebot add @BotUsername -100DATABASE_ID\n/position before|after"
+            "\n/admin add|remove USER_ID"
+        )
+    if cmd == "/source":
+        require(
+            len(args) == 2 and args[0] in ("add", "remove"),
+            "Use /source add|remove -100CHANNEL_ID",
+        )
+        try:
+            channel = int(args[1])
+        except ValueError:
+            raise Invalid("invalid channel ID")
+        sources = set(cfg.sources)
+        if args[0] == "add":
+            sources.add(channel)
+        else:
+            require(channel in sources, "unknown source")
+            sources.remove(channel)
+        set_routes(store, cfg, sources=sorted(sources))
+        return command(store, cfg, "/settings")
+    if cmd == "/destination":
+        require(
+            len(args) == 2 and args[0] == "set", "Use /destination set -100CHANNEL_ID"
+        )
+        try:
+            channel = int(args[1])
+        except ValueError:
+            raise Invalid("invalid channel ID")
+        set_routes(store, cfg, dest=channel)
+        return command(store, cfg, "/settings")
+    if cmd == "/position":
+        require(
+            len(args) == 1 and args[0] in ("before", "after"),
+            "Use /position before|after",
+        )
+        set_routes(store, cfg, position=args[0])
+        return command(store, cfg, "/settings")
+    if cmd == "/update":
+        current = store.get("update", {})
+        if args == ["status"]:
+            if current.get("state") in ("requested", "running", "replacing"):
+                return "Update: " + current["state"]
+            return "Update: " + (
+                current.get("message") or current.get("state") or "idle"
+            )
+        if args == ["cancel"]:
+            store.cancel_requested_update()
+            return "Waiting update cancelled"
+        require(not args, "Use /update, /update status or /update cancel")
+        require(
+            current.get("state") not in ("requested", "running", "replacing"),
+            "Update already running",
+        )
+        store.set(
+            "update",
+            {
+                "state": "requested",
+                "id": uuid.uuid4().hex,
+                "previous_paused": bool(store.get("paused")),
+            },
+        )
+        return "Update requested. Queue waits until the update finishes."
+    if cmd == "/filebot":
+        bots = store.get("bots", {})
+        selected = store.get("selected")
+        if args == ["list"]:
+            return (
+                "\n".join(
+                    f"{'*' if selected == b else ''}@{b} {db}"
+                    for b, (_, db) in bots.items()
+                )
+                or "No bots"
+            )
+        if args == ["off"]:
+            store.set("selected", None)
+            return "New submissions disabled"
+        require(
+            len(args) >= 2 and args[1].startswith("@"), "expected action @BotUsername"
+        )
+        name = args[1][1:].lower()
+        if args[0] == "add" and len(args) == 3:
+            binding = cfg.bindings.get(name)
+            if resolved_bot is not None:
+                require(
+                    re.fullmatch(r"[a-z0-9_]{2,29}bot", name), "invalid bot username"
+                )
+                try:
+                    proposed = [int(resolved_bot), int(args[2])]
+                except ValueError:
+                    raise Invalid("invalid channel ID")
+                require(
+                    not binding or binding == proposed,
+                    "existing bot/database binding cannot be changed",
+                )
+                new_bindings = dict(cfg.bindings)
+                new_bindings[name] = proposed
+                set_routes(store, cfg, bindings=new_bindings)
+                binding = proposed
+            require(
+                binding and str(binding[1]) == args[2], "check bot/database pairing"
+            )
+            bots[name] = binding
+            store.set("bots", bots)
+        elif name in bots and args[0] == "use":
+            store.set("selected", name)
+        elif name in bots and args[0] == "remove":
+            del bots[name]
+            store.set("bots", bots)
+            if name == selected:
+                store.set("selected", None)
+        else:
+            raise Invalid("unknown command or bot")
+        return command(store, cfg, "/filebot list")
+    if cmd not in ("/queue", "/preview", "/confirm"):
+        return store.enqueue([cmd, *args], cfg)
+    jobs = store.find(*ACTIVE)
+    if cmd in ("/preview", "/confirm"):
+        require(jobs and jobs[0]["status"] == "Link generated", "no pending preview")
+        j = jobs[0]
+        if cmd == "/confirm":
+            require(args == [str(j["id"])], "wrong preview ID")
+            j["approved"] = True
+        store.save(j, "Queued")
+        return summary(j)
+    if not args or args == ["done"]:
+        states = (
+            ("Published", "Cancelled", "Failed", "Uncertain")
+            if args
+            else (*ACTIVE, "Failed", "Uncertain")
+        )
+        rows = store.find(*states)
+        return (
+            ("Paused" if store.get("paused") else "Running")
+            + f" ({len(rows)})\n"
+            + "\n".join(summary(j) for j in (rows[-50:] if args else rows[:50]))
+        )
+    if args in (["pause"], ["resume"]):
+        store.set("paused", args == ["pause"])
+        return "Paused after current operation" if store.get("paused") else "Running"
+    if args in (["cancel"], ["discard"]):
+        waiting = [j for j in jobs if j["status"] in ("Queued", "Link generated")]
+        require(waiting, "no waiting job")
+        targets = waiting[:1] if args == ["cancel"] else waiting
+        for j in targets:
+            store.save(j, "Cancelled")
+        return f"Cancelled {len(targets)} waiting job(s)"
+    if args[0] == "resolve" and len(args) >= 2 and args[1].isdigit():
+        j = store.job(int(args[1]))
+        require(j["status"] in ("Failed", "Uncertain"), "job not recoverable")
+        if j["status"] == "Uncertain":
+            if args[2:] == ["cancel"]:
+                store.save(j, "Cancelled", "owner closed after inspection")
+                return summary(j)
+            if args[2:] != ["retry"]:
+                return (
+                    summary(j)
+                    + "\nInspect DB and destination. If the DB upload is present, use "
+                    f"/queue resolve {j['id']} upload DB_MESSAGE_ID [DB_MESSAGE_ID ...]."
+                    "\nAppend retry only if not sent, or cancel to close."
+                )
+        j["approved"] = False
+        store.save(j, "Queued")
+        return summary(j)
+    raise Invalid("unknown queue command")
+
+
+async def main():
+    cfg = settings()
+    path = Path(os.getenv("DATA_DIR", "data"))
+    path.mkdir(exist_ok=True)
+    lock = (path / "worker.lock").open("a")
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    store = Store(path / "queue.sqlite")
+    load_routes(store, cfg)
+    client = Client(
+        "automation",
+        api_id=int(os.environ["API_ID"]),
+        api_hash=os.environ["API_HASH"],
+        bot_token=os.environ["BOT_TOKEN"],
+        in_memory=True,
+        workers=1,
+        parse_mode=enums.ParseMode.DISABLED,
+        sleep_threshold=0,
+    )
+    session_directory = path / "user-session"
+    session_directory.mkdir(mode=0o700, exist_ok=True)
+    session_directory.chmod(0o700)
+    clear_interrupted_downloads(session_directory)
+    user_session = UserSession(
+        session_directory, int(os.environ["API_ID"]), os.environ["API_HASH"]
+    )
+    worker = Worker(client, store, cfg, user_session)
+    operation_lock = asyncio.Lock()
+    qr_task = None
+
+    async def notify(text, reply_markup=None, chat_id=None):
+        text = text or "(empty)"
+        target = cfg.owner if chat_id is None else chat_id
+        markup = main_keyboard() if reply_markup is None else reply_markup
+        chunks = [text[offset : offset + 3500] for offset in range(0, len(text), 3500)]
+        for index, chunk in enumerate(chunks):
+            chunk_markup = markup if index == len(chunks) - 1 else None
+            try:
+                await client.send_message(
+                    target,
+                    chunk,
+                    disable_web_page_preview=True,
+                    reply_markup=chunk_markup,
+                )
+            except errors.FloodWait as e:
+                await asyncio.sleep(e.value)
+                await client.send_message(
+                    target,
+                    chunk,
+                    disable_web_page_preview=True,
+                    reply_markup=chunk_markup,
+                )
+
+    async def edit_panel(query, text, reply_markup=None):
+        text = (text or "(empty)")[:4000]
+        try:
+            await query.message.edit_text(
+                text,
+                disable_web_page_preview=True,
+                reply_markup=reply_markup,
+            )
+        except errors.MessageNotModified:
+            pass
+        except errors.FloodWait as e:
+            await asyncio.sleep(e.value)
+            await query.message.edit_text(
+                text,
+                disable_web_page_preview=True,
+                reply_markup=reply_markup,
+            )
+
+    async def _authorized(_, __, update):
+        return bool(update.from_user) and is_authorized(
+            store, cfg, update.from_user.id
+        )
+
+    authorized_filter = filters.create(_authorized)
+
+    async def qr_login():
+        qr_message = None
+        try:
+            while True:
+                async with operation_lock:
+                    if user_session.stage != "qr":
+                        return
+                    result = await user_session.qr_exchange()
+                    if qr_message:
+                        try:
+                            await qr_message.delete()
+                        except Exception:
+                            pass
+                        qr_message = None
+                    if isinstance(result, str):
+                        await notify(result)
+                        return
+                    qr_message = await client.send_photo(
+                        cfg.owner,
+                        login_qr_image(result.token),
+                        caption=(
+                            "On a device already signed in to your account, open Telegram "
+                            "Settings > Devices > Link Desktop Device and scan this QR. "
+                            "Only scan it yourself; it grants account access. "
+                            "This code refreshes automatically. /login cancel stops login."
+                        ),
+                    )
+                    expires = result.expires
+                await user_session.wait_for_qr_update(expires)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - do not leak login tokens
+            async with operation_lock:
+                await user_session.close()
+            try:
+                detail = str(exc) if isinstance(exc, Invalid) else type(exc).__name__
+                await notify("QR login failed: " + detail)
+            except Exception:
+                pass
+        finally:
+            if qr_message:
+                try:
+                    await qr_message.delete()
+                except Exception:
+                    pass
+
+    @client.on_message(
+        filters.private & authorized_filter & filters.text & filters.incoming
+    )
+    async def handle(_, m):
+        nonlocal qr_task
+        actor = m.from_user.id
+        is_owner = actor == cfg.owner
+        response_markup = None
+        try:
+            async with operation_lock:
+                resolved_bot = None
+                auto_added = []
+                in_owner_login = is_owner and bool(user_session.stage)
+                effective_text = (
+                    m.text
+                    if in_owner_login
+                    else BUTTON_COMMANDS.get(m.text.strip(), m.text)
+                )
+                parts = effective_text.split()
+                if parts:
+                    parts[0] = parts[0].lower().split("@", 1)[0]
+                if parts and parts[0] in ("/login", "/logout") and not is_owner:
+                    raise Invalid("owner only")
+                if is_owner and parts == ["/login", "cancel"]:
+                    if user_session.stage:
+                        if qr_task and not qr_task.done():
+                            qr_task.cancel()
+                        await user_session.close()
+                        response = "Login cancelled."
+                    else:
+                        response = "No login in progress."
+                elif is_owner and user_session.stage == "qr":
+                    response = "Scan the QR code or send /login cancel."
+                elif is_owner and user_session.stage:
+                    try:
+                        deleted = await m.delete()
+                        require(deleted, "Login message was not deleted")
+                    except Exception:  # noqa: BLE001 - fail closed if a credential cannot be deleted
+                        await user_session.close()
+                        raise Invalid(
+                            "Could not delete the login message; login cancelled. Delete it manually."
+                        )
+                    response = await user_session.reply(m.text)
+                elif is_owner and parts == ["/login"]:
+                    response = await user_session.begin()
+                elif is_owner and parts == ["/login", "qr"]:
+                    response = await user_session.begin_qr()
+                    if user_session.stage == "qr":
+                        qr_task = asyncio.create_task(qr_login())
+                elif is_owner and parts == ["/logout"]:
+                    response = await user_session.logout()
+                else:
+                    response = None
+                if response is not None:
+                    await notify(response, chat_id=actor)
+                    return
+                if (
+                    parts
+                    and not parts[0].startswith("/")
+                    and cfg.dest is not None
+                    and store.get("selected") in store.get("bots", {})
+                    and 1 <= len(parts) <= 50
+                ):
+                    sources_in_links = source_ids_from_links(parts)
+                    if sources_in_links:
+                        reserved = {cfg.dest, *(db for _, db in cfg.bindings.values())}
+                        new_sources = [s for s in sources_in_links if s not in cfg.sources]
+                        for src in new_sources:
+                            require(
+                                src not in reserved,
+                                "source channel conflicts with destination or database channel",
+                            )
+                            await worker.check_source(src)
+                        if new_sources:
+                            set_routes(
+                                store,
+                                cfg,
+                                sources=sorted(cfg.sources | set(new_sources)),
+                            )
+                            auto_added = new_sources
+                if len(parts) == 4 and parts[:2] == ["/filebot", "add"]:
+                    bot = await client.get_users(parts[2])
+                    require(
+                        bot.is_bot
+                        and (bot.username or "").lower()
+                        == parts[2].lstrip("@").lower(),
+                        "bot identity mismatch",
+                    )
+                    try:
+                        channel = int(parts[3])
+                    except ValueError:
+                        raise Invalid("invalid channel ID")
+                    await worker.admin(channel, "me")
+                    await worker.admin(channel, bot.id)
+                    resolved_bot = bot.id
+                if (len(parts) == 3 and parts[:2] == ["/source", "add"]) or (
+                    len(parts) == 3 and parts[:2] == ["/destination", "set"]
+                ):
+                    try:
+                        channel = int(parts[2])
+                    except ValueError:
+                        raise Invalid("invalid channel ID")
+                    if parts[0] == "/source":
+                        await worker.check_source(channel)
+                    else:
+                        chat = await client.get_chat(channel)
+                        require(
+                            chat.type == enums.ChatType.CHANNEL and chat.id == channel,
+                            "expected channel",
+                        )
+                        await worker.admin(channel, "me")
+                if len(parts) >= 4 and parts[:2] == ["/queue", "resolve"] and parts[3] == "upload":
+                    require(
+                        5 <= len(parts) <= 14
+                        and all(re.fullmatch(r"[1-9][0-9]{0,9}", p) for p in [parts[2], *parts[4:]]),
+                        "Use /queue resolve JOB_ID upload DB_MESSAGE_ID [DB_MESSAGE_ID ...]",
+                    )
+                    ids = [int(p) for p in parts[4:]]
+                    require(all(i < 2**31 for i in ids), "Invalid DB message ID")
+                    response = await worker.recover_upload(store.job(int(parts[2])), ids)
+                else:
+                    response_markup = markup_for_command(store, effective_text)
+                    response = command(
+                        store, cfg, effective_text, resolved_bot, actor_id=actor
+                    )
+                    if auto_added:
+                        response += "\nAuto-added source(s): " + ", ".join(
+                            map(str, auto_added)
+                        )
+                    if parts and parts[0] in ("/queue", "/update"):
+                        response_markup = markup_for_command(store, effective_text)
+        except Invalid as e:
+            response = str(e)
+            response_markup = None
+        except Exception as e:  # noqa: BLE001 - report type only; never disclose credentials
+            response = type(e).__name__
+            response_markup = None
+        try:
+            await notify(response, reply_markup=response_markup, chat_id=actor)
+        except Exception as exc:  # noqa: BLE001 - avoid leaking exception details or tokens
+            print("Reply failed:", type(exc).__name__, flush=True)
+
+    @client.on_callback_query(authorized_filter)
+    async def handle_callback(_, query):
+        data = query.data or ""
+        actor = query.from_user.id
+        try:
+            if data == "ui:close":
+                await query.answer()
+                try:
+                    await query.message.delete()
+                except Exception:
+                    pass
+                return
+            async with operation_lock:
+                if data.startswith("confirm:") and data[8:].isdigit():
+                    job_id = data[8:]
+                    response = command(store, cfg, f"/confirm {job_id}", actor_id=actor)
+                    await query.answer(f"Confirmed #{job_id}")
+                    await edit_panel(query, response)
+                elif data.startswith("cancel:") and data[7:].isdigit():
+                    j = store.job(int(data[7:]))
+                    require(
+                        j["status"] in ("Queued", "Link generated"),
+                        "job is not waiting",
+                    )
+                    store.save(j, "Cancelled", "cancelled via button")
+                    await query.answer(f"Cancelled #{j['id']}")
+                    await edit_panel(query, summary(j))
+                elif data == "queue:refresh":
+                    response = command(store, cfg, "/queue", actor_id=actor)
+                    await query.answer("Refreshed")
+                    await edit_panel(query, response, queue_keyboard(bool(store.get("paused"))))
+                elif data == "queue:done":
+                    response = command(store, cfg, "/queue done", actor_id=actor)
+                    await query.answer("Completed jobs")
+                    await edit_panel(query, response, queue_keyboard(bool(store.get("paused"))))
+                elif data in ("queue:pause", "queue:resume"):
+                    action = data.split(":", 1)[1]
+                    command(store, cfg, f"/queue {action}", actor_id=actor)
+                    response = command(store, cfg, "/queue", actor_id=actor)
+                    await query.answer("Paused" if action == "pause" else "Running")
+                    await edit_panel(query, response, queue_keyboard(bool(store.get("paused"))))
+                elif data == "settings:refresh":
+                    response = command(store, cfg, "/settings", actor_id=actor)
+                    await query.answer("Refreshed")
+                    await edit_panel(query, response, settings_keyboard())
+                elif data == "filebot:list":
+                    response = command(store, cfg, "/filebot list", actor_id=actor)
+                    await query.answer("Filebots")
+                    await edit_panel(query, response, settings_keyboard())
+                elif data == "position:toggle":
+                    next_pos = "before" if cfg.position == "after" else "after"
+                    response = command(store, cfg, f"/position {next_pos}", actor_id=actor)
+                    await query.answer(f"Position: {next_pos}")
+                    await edit_panel(query, response, settings_keyboard())
+                elif data == "admin:list":
+                    response = command(store, cfg, "/admin list", actor_id=actor)
+                    await query.answer("Admins")
+                    await edit_panel(query, response, settings_keyboard())
+                elif data == "update:status":
+                    response = command(store, cfg, "/update status", actor_id=actor)
+                    await query.answer("Status updated")
+                    await edit_panel(
+                        query,
+                        response,
+                        update_keyboard(store.get("update", {}).get("state")),
+                    )
+                elif data == "update:cancel":
+                    response = command(store, cfg, "/update cancel", actor_id=actor)
+                    await query.answer("Cancelled")
+                    await edit_panel(query, response, update_keyboard())
+                else:
+                    await query.answer("Unknown action", show_alert=True)
+        except Invalid as e:
+            try:
+                await query.answer(str(e)[:190], show_alert=True)
+            except Exception:
+                pass
+        except Exception as exc:  # noqa: BLE001 - never expose credentials
+            try:
+                await query.answer(type(exc).__name__, show_alert=True)
+            except Exception:
+                pass
+
+    async def loop():
+        while True:
+            preview_markup = None
+            async with operation_lock:
+                update = store.get("update", {})
+                if update.get("state") in ("requested", "running", "replacing"):
+                    result = None
+                elif update.get("state") in ("done", "failed"):
+                    result = update.get("message") or "Update finished"
+                else:
+                    result = await worker.tick()
+                    if result:
+                        active_jobs = store.find(*ACTIVE)
+                        if (
+                            active_jobs
+                            and active_jobs[0]["status"] == "Link generated"
+                            and active_jobs[0].get("link")
+                            and result == summary(active_jobs[0])
+                        ):
+                            preview_markup = preview_keyboard(active_jobs[0])
+            if result:
+                try:
+                    await notify(result, reply_markup=preview_markup)
+                    if update.get("state") in ("done", "failed"):
+                        async with operation_lock:
+                            if store.get("update", {}).get("id") == update.get("id"):
+                                store.set("update", {})
+                except Exception as exc:  # noqa: BLE001 - keep queue alive after notification errors
+                    print("Notification failed:", type(exc).__name__, flush=True)
+            await asyncio.sleep(1)
+
+    async def health():
+        while client.is_connected:
+            (path / "heartbeat").write_text(str(time.time()))
+            await asyncio.sleep(20)
+
+    print("Connecting to Telegram...", flush=True)
+    try:
+        async with client:
+            print(
+                "Telegram connected:",
+                f"@{client.me.username}" if client.me.username else "bot account",
+                flush=True,
+            )
+            async with operation_lock:
+                try:
+                    await asyncio.wait_for(user_session.restore(), timeout=15)
+                except TimeoutError:
+                    await user_session.close()
+                    print("User session restore timed out; use /login", flush=True)
+            try:
+                await notify(startup_message(client, store, cfg, user_session))
+            except Exception as exc:  # noqa: BLE001 - never block startup on notification errors
+                print("Startup notify failed:", type(exc).__name__, flush=True)
+            tasks = [asyncio.create_task(fn()) for fn in (loop, health, idle)]
+            done, pending = await asyncio.wait(
+                tasks, return_when=asyncio.FIRST_COMPLETED
+            )
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            for task in done:
+                task.result()
+    finally:
+        try:
+            if qr_task:
+                qr_task.cancel()
+                await asyncio.gather(qr_task, return_exceptions=True)
+            await user_session.close()
+        finally:
+            store.sql.close()
+            lock.close()
+
+
+if __name__ == "__main__":
+    logging.disable(logging.CRITICAL)
+    try:
+        asyncio.run(main())
+    except Exception as e:  # noqa: BLE001 - avoid printing connection secrets
+        print(
+            "Startup/worker failed:",
+            str(e) if isinstance(e, Invalid) else type(e).__name__,
+        )
+        raise SystemExit(1)

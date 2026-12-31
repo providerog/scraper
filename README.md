@@ -1,0 +1,70 @@
+# Corning Media Automation (`scraper`)
+
+Standalone Telegram controller for an owner, authorized admins, and one or more already-deployed Corning bots. Each post requires preview approval before publishing. A Telegram user session can read joined source channels (including forward-restricted sources where the user account has access) without needing bot admin rights on the source.
+
+## Features
+
+- **Auto-source fetch:** Set `/destination` and `/filebot use`, then send private post links (`https://t.me/c/<channel>/<msg_id>`, 1–50 links). Accessible source channels are verified and saved automatically without running `/source add` first.
+- **Owner-managed admins:** Authorize or revoke trusted user IDs dynamically (no restart required) with `/admin add|remove|list|clear`. Sensitive actions (`/admin`, `/login`, `/logout`, `/update`) remain strictly owner-only.
+- **Startup / restart alerts:** Whenever the bot starts or restarts, it notifies `OWNER_ID` with bot username, timestamp (IST), user session status, queue summary, sources count, destination, active filebot, and admin count.
+- **Styled small-caps UI & inline controls:** Persistent reply keyboard (`▸ sᴇᴛᴛɪɴɢs`, `▸ ǫᴜᴇᴜᴇ`, `▸ ᴘʀᴇᴠɪᴇᴡ`, `▸ ғɪʟᴇʙᴏᴛs`, `◈ ʟᴏɢɪɴ`, `↻ ᴜᴘᴅᴀᴛᴇ`) plus inline buttons for preview (`▸ ᴏᴘᴇɴ ʟɪɴᴋ`, `✓ ᴄᴏɴғɪʀᴍ #<id>`, `✕ ᴄᴀɴᴄᴇʟ`), queue, settings, and updates.
+- **QR & phone login:** `/login` (phone/code/2FA, deletes credential messages before processing) and `/login qr` (auto-refreshing QR login with DC migration). Session strings are encrypted at rest with a key derived from `API_HASH`.
+- **Verified media transfer:** Reuses cached media when Telegram allows it; otherwise downloads via the user session, uploads through the bot to the unprotected Corning database channel, and verifies SHA-256 digests before generating links and before publishing.
+- **Crash recovery & upload recovery:** Resumes queued jobs after restarts; interrupted uploads/publishes are marked **Uncertain**. Visible database uploads can be recovered with `/queue resolve JOB_ID upload DB_MESSAGE_ID [...]`.
+- **Self-update from Telegram:** Owner can run `/update` (checks origin `providerog/scraper`, branch `main`, clean tracked state, fast-forward fetch, rebuilds images, waits for healthchecks).
+
+## Setup (Ubuntu VPS + Docker Compose)
+
+```sh
+git clone https://github.com/providerog/scraper.git
+cd scraper
+umask 077
+cp -n .env.example .env
+chmod 600 .env
+nano .env
+docker compose config --quiet
+docker compose up -d --build
+docker compose ps
+docker compose logs --tail 40 automation
+```
+
+Required `.env` variables:
+- `API_ID` — from my.telegram.org
+- `API_HASH` — from my.telegram.org
+- `BOT_TOKEN` — controller bot token from @BotFather
+- `OWNER_ID` — your numeric Telegram user ID
+- `COMPOSE_PROJECT_NAME` — defaults to `scraper`
+- `GITHUB_TOKEN` — optional read-only token (only needed if the repo is private)
+
+Keep `.env` and `data/` out of Git.
+
+## Commands
+
+### Owner & Authorized Admins
+- `/start` — help summary and keyboard
+- `/settings` — current routes, destination, position, filebots, admin count
+- `/destination set -100CHANNEL_ID` — set destination channel (bot must be admin with post rights)
+- `/filebot add @BotUsername -100DATABASE_ID` — bind a Corning bot to its unprotected database channel
+- `/filebot use @BotUsername` | `/filebot list` | `/filebot remove @BotUsername` | `/filebot off`
+- `/source add|remove -100CHANNEL_ID` — manually manage sources (optional; sending a post link auto-adds accessible sources)
+- `/position before|after` — place generated Corning link before or after the caption
+- `https://t.me/c/1234567890/42` — submit 1–50 post links
+- `/preview` — resend pending preview
+- `/confirm ID` — approve preview job for publishing
+- `/queue` | `/queue done` | `/queue pause` | `/queue resume` | `/queue cancel` | `/queue discard`
+- `/queue resolve ID` | `/queue resolve ID retry` | `/queue resolve ID cancel` | `/queue resolve ID upload DB_MESSAGE_ID [...]`
+
+### Owner Only
+- `/login` — connect Telegram user account (phone/OTP/2FA)
+- `/login qr` — connect via QR code (`Settings > Devices > Link Desktop Device`)
+- `/login cancel` — stop an unfinished login
+- `/logout` — disconnect and remove saved local session
+- `/admin` | `/admin list` | `/admin add USER_ID` | `/admin remove USER_ID` | `/admin clear`
+- `/update` | `/update status` | `/update cancel`
+
+## Validation
+
+```sh
+python -m pip install -r requirements.txt
+python -m unittest -v
+```

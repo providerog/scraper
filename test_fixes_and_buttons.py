@@ -1,0 +1,368 @@
+"""Regression tests for bug fixes and redesigned small-caps button controls."""
+
+import asyncio
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace as Obj
+from unittest.mock import AsyncMock, patch
+
+from pyrogram import Client, enums, errors, handlers, types
+
+import app
+from mapping import buttons
+from media_transfer import clear_interrupted_downloads, media_options
+from queue_store import Store
+from user_session import UserSession
+
+
+class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = Store(str(Path(self.tmp.name) / "queue.sqlite"))
+        self.addCleanup(self.store.sql.close)
+        self.env = {
+            "API_ID": "1",
+            "API_HASH": "fake",
+            "BOT_TOKEN": "fake",
+            "OWNER_ID": "1",
+            "SOURCE_CHANNELS": " -1001234567890 , , ",
+            "DESTINATION_CHANNEL": " -1001234567891 ",
+            "CORNING_BINDINGS": " , ExampleBot:111:-1001234567892 , ",
+            "LINK_POSITION": " after ",
+        }
+        with patch.dict(os.environ, self.env, clear=True):
+            self.cfg = app.settings()
+
+    def test_settings_strips_whitespace_and_blank_entries(self):
+        self.assertEqual(self.cfg.sources, {-1001234567890})
+        self.assertEqual(self.cfg.dest, -1001234567891)
+        self.assertEqual(self.cfg.bindings, {"examplebot": [111, -1001234567892]})
+        self.assertEqual(self.cfg.position, "after")
+
+    def test_styled_button_labels_and_bot_suffix_commands(self):
+        self.assertIn("Sources:", app.command(self.store, self.cfg, "▸ sᴇᴛᴛɪɴɢs"))
+        self.assertIn("Running", app.command(self.store, self.cfg, "▸ ǫᴜᴇᴜᴇ"))
+        self.assertIn("No bots", app.command(self.store, self.cfg, "▸ ғɪʟᴇʙᴏᴛs"))
+        self.assertIn("/update", app.command(self.store, self.cfg, "/start@ExampleBot"))
+        self.assertIn("/logout", app.command(self.store, self.cfg, "/start"))
+
+    async def test_all_keyboards_are_serializable_with_new_style(self):
+        main = app.main_keyboard()
+        preview = app.preview_keyboard({"id": 7, "link": "https://t.me/bot?start=abc"})
+        queue_run = app.queue_keyboard(False)
+        queue_pause = app.queue_keyboard(True)
+        settings = app.settings_keyboard()
+        upd_req = app.update_keyboard("requested")
+        upd_idle = app.update_keyboard("idle")
+
+        for markup in (main, preview, queue_run, queue_pause, settings, upd_req, upd_idle):
+            await markup.write(None)
+
+        flat_main = [b for row in main.keyboard for b in row]
+        self.assertIn("▸ sᴇᴛᴛɪɴɢs", flat_main)
+        self.assertIn("↻ ᴜᴘᴅᴀᴛᴇ", flat_main)
+        self.assertEqual(preview.inline_keyboard[0][0].text, "▸ ᴏᴘᴇɴ ʟɪɴᴋ")
+        self.assertEqual(preview.inline_keyboard[1][0].callback_data, "confirm:7")
+        self.assertEqual(preview.inline_keyboard[1][1].callback_data, "cancel:7")
+        self.assertEqual(queue_run.inline_keyboard[0][0].callback_data, "queue:pause")
+        self.assertEqual(queue_pause.inline_keyboard[0][0].callback_data, "queue:resume")
+        self.assertEqual(upd_req.inline_keyboard[0][1].callback_data, "update:cancel")
+        self.assertEqual(upd_idle.inline_keyboard[0][1].callback_data, "ui:close")
+
+    def test_audio_metadata_defaults_to_empty_strings(self):
+        opts = media_options(
+            "audio",
+            Obj(duration=None, performer=None, title=None, file_name="dir/song.mp3"),
+            Obj(has_media_spoiler=False),
+        )
+        self.assertEqual(opts["duration"], 0)
+        self.assertEqual(opts["performer"], "")
+        self.assertEqual(opts["title"], "")
+        self.assertEqual(opts["file_name"], "song.mp3")
+
+    def test_clear_interrupted_downloads_ignores_vanished_dir(self):
+        with patch("media_transfer.Path.glob", return_value=[Path("/nonexistent/corning-missing")]):
+            clear_interrupted_downloads("session-x")
+
+    def test_buttons_strip_whitespace_and_reject_invalid_scheme(self):
+        msg = Obj(
+            reply_markup=types.InlineKeyboardMarkup(
+                [
+                    [
+                        types.InlineKeyboardButton("OK", url="  https://example.com/a "),
+                        types.InlineKeyboardButton("Bad", url="javascript:alert(1)"),
+                    ]
+                ]
+            )
+        )
+        result = buttons(msg)
+        self.assertEqual(len(result.inline_keyboard), 1)
+        self.assertEqual(result.inline_keyboard[0][0].url, "https://example.com/a")
+        self.assertEqual(len(result.inline_keyboard[0]), 1)
+
+    async def test_logout_clears_local_session_on_remote_errors(self):
+        for exc in (errors.AuthKeyUnregistered(), RuntimeError("network")):
+            session = UserSession(self.tmp.name, 1, "api-hash")
+            session.session_file.write_bytes(b"encrypted")
+            fake = Obj(
+                is_initialized=True,
+                is_connected=True,
+                log_out=AsyncMock(side_effect=exc),
+                stop=AsyncMock(),
+            )
+            session.client = fake
+            session.stage = "code"
+            result = await session.logout()
+            self.assertEqual(result, "User account disconnected.")
+            self.assertFalse(session.session_file.exists())
+            self.assertIsNone(session.client)
+            self.assertIsNone(session.stage)
+            if isinstance(exc, RuntimeError):
+                fake.stop.assert_awaited_once()
+
+    async def test_callback_query_toggle_and_confirm(self):
+        class SyntheticCallback:
+            def __init__(self, user_id, data):
+                self.user_id = user_id
+                self.data = data
+
+        class SyntheticMessage:
+            def __init__(self, user_id, text):
+                self.user_id = user_id
+                self.text = text
+
+        done = asyncio.Event()
+        answers, edits, sends = [], [], []
+
+        async def start(client):
+            client.is_connected = True
+            client.skip_updates = True
+            client.me = types.User(id=20, first_name="Bot", is_bot=True, username="ExampleBot")
+
+            async def parse_msg(update, users, chats):
+                return types.Message(
+                    id=1,
+                    chat=types.Chat(id=update.user_id, type=enums.ChatType.PRIVATE),
+                    from_user=types.User(id=update.user_id, first_name="Owner"),
+                    text=update.text,
+                    outgoing=False,
+                ), handlers.MessageHandler
+
+            async def parse_cb(update, users, chats):
+                async def edit_text(text, **kwargs):
+                    edits.append((text, kwargs.get("reply_markup")))
+
+                msg = Obj(
+                    id=2,
+                    chat=types.Chat(id=update.user_id, type=enums.ChatType.PRIVATE),
+                    edit_text=edit_text,
+                    delete=AsyncMock(),
+                )
+                return Obj(
+                    id="cb1",
+                    data=update.data,
+                    inline_message_id=None,
+                    from_user=types.User(id=update.user_id, first_name="Owner"),
+                    message=msg,
+                    answer=AsyncMock(side_effect=lambda *a, **kw: answers.append((update.data, a, kw))),
+                ), handlers.CallbackQueryHandler
+
+            client.dispatcher.update_parsers[SyntheticMessage] = parse_msg
+            client.dispatcher.update_parsers[SyntheticCallback] = parse_cb
+            await client.dispatcher.start()
+            client.dispatcher.updates_queue.put_nowait((SyntheticMessage(1, "▸ ǫᴜᴇᴜᴇ"), {}, {}))
+            client.dispatcher.updates_queue.put_nowait((SyntheticCallback(2, "queue:pause"), {}, {}))
+            client.dispatcher.updates_queue.put_nowait((SyntheticCallback(1, "queue:pause"), {}, {}))
+            client.dispatcher.updates_queue.put_nowait((SyntheticCallback(1, "queue:resume"), {}, {}))
+            return client
+
+        async def stop(client):
+            client.is_connected = False
+            await client.dispatcher.stop()
+
+        async def fake_send(client, chat_id, text, **kwargs):
+            sends.append((chat_id, text, kwargs.get("reply_markup")))
+
+        async def fake_idle():
+            for _ in range(50):
+                if len(answers) >= 2:
+                    done.set()
+                    return
+                await asyncio.sleep(0.05)
+            raise TimeoutError("callbacks did not execute")
+
+        with tempfile.TemporaryDirectory() as directory:
+            env = {
+                "API_ID": "123",
+                "API_HASH": "synthetic",
+                "BOT_TOKEN": "synthetic",
+                "OWNER_ID": "1",
+                "DATA_DIR": directory,
+            }
+            with (
+                patch.dict(os.environ, env, clear=True),
+                patch.object(Client, "start", start),
+                patch.object(Client, "stop", stop),
+                patch.object(Client, "send_message", fake_send),
+                patch.object(app, "idle", fake_idle),
+            ):
+                await app.main()
+
+        self.assertEqual(len(sends), 2)
+        self.assertIn("Bot restarted and is now online", sends[0][1])
+        self.assertIn("Running", sends[1][1])
+        self.assertIsInstance(sends[1][2], types.InlineKeyboardMarkup)
+        self.assertEqual([a[0] for a in answers], ["queue:pause", "queue:resume"])
+        self.assertIn("Paused", edits[0][0])
+        self.assertIn("Running", edits[1][0])
+        self.assertEqual(edits[0][1].inline_keyboard[0][0].callback_data, "queue:resume")
+        self.assertEqual(edits[1][1].inline_keyboard[0][0].callback_data, "queue:pause")
+
+    def test_admin_management_and_owner_only_guards(self):
+        from mapping import Invalid
+
+        self.assertIn("No extra admins", app.command(self.store, self.cfg, "/admin list", actor_id=1))
+        self.assertIn("222", app.command(self.store, self.cfg, "/admin add 222", actor_id=1))
+        self.assertTrue(app.is_authorized(self.store, self.cfg, 1))
+        self.assertTrue(app.is_authorized(self.store, self.cfg, 222))
+        self.assertFalse(app.is_authorized(self.store, self.cfg, 333))
+        self.assertIn("Admins: 1", app.command(self.store, self.cfg, "/settings", actor_id=222))
+        self.assertIn("Running", app.command(self.store, self.cfg, "/queue", actor_id=222))
+        for forbidden in ("/admin list", "/admin add 444", "/update", "/update status", "/login", "/logout"):
+            with self.assertRaisesRegex(Invalid, "owner only"):
+                app.command(self.store, self.cfg, forbidden, actor_id=222)
+        with self.assertRaises(Invalid):
+            app.command(self.store, self.cfg, "/admin add 1", actor_id=1)
+        with self.assertRaises(Invalid):
+            app.command(self.store, self.cfg, "/admin add 222", actor_id=1)
+        self.assertIn("removed: 222", app.command(self.store, self.cfg, "/admin remove 222", actor_id=1))
+        self.assertFalse(app.is_authorized(self.store, self.cfg, 222))
+        app.command(self.store, self.cfg, "/admin add 555", actor_id=1)
+        self.assertIn("removed", app.command(self.store, self.cfg, "/admin clear", actor_id=1))
+        self.assertEqual(app.get_admins(self.store), [])
+
+    def test_source_ids_from_links_and_startup_message(self):
+        self.assertEqual(
+            app.source_ids_from_links(
+                [
+                    "https://t.me/c/3664590902/10",
+                    "https://t.me/c/3664590902/11?single",
+                    "https://t.me/c/3664590903/5",
+                ]
+            ),
+            [-1003664590902, -1003664590903],
+        )
+        self.assertIsNone(app.source_ids_from_links(["https://t.me/c/1/2", "not-a-link"]))
+        msg = app.startup_message(
+            Obj(me=Obj(username="MyCtrlBot")),
+            self.store,
+            self.cfg,
+            Obj(client=Obj(is_initialized=True)),
+        )
+        self.assertIn("Bot restarted and is now online (@MyCtrlBot).", msg)
+        self.assertIn("IST", msg)
+        self.assertIn("User session: Active", msg)
+        self.assertIn("Admins: 0", msg)
+
+    async def test_auto_fetch_source_and_dynamic_admin_dispatch(self):
+        from test_user_source import Reader
+
+        class SyntheticMessage:
+            def __init__(self, user_id, text):
+                self.user_id = user_id
+                self.text = text
+
+        sends = []
+        done = asyncio.Event()
+
+        class Session:
+            def __init__(self):
+                self.client = Reader()
+                self.stage = None
+
+            async def restore(self):
+                return True
+
+            async def close(self):
+                pass
+
+        async def start(client):
+            client.is_connected = True
+            client.skip_updates = True
+            client.me = types.User(id=20, first_name="Bot", is_bot=True, username="ExampleBot")
+
+            async def parse(update, users, chats):
+                return types.Message(
+                    id=1,
+                    chat=types.Chat(id=update.user_id, type=enums.ChatType.PRIVATE),
+                    from_user=types.User(id=update.user_id, first_name="User"),
+                    text=update.text,
+                    outgoing=False,
+                ), handlers.MessageHandler
+
+            client.dispatcher.update_parsers[SyntheticMessage] = parse
+            await client.dispatcher.start()
+            for msg in (
+                SyntheticMessage(2, "/settings"),
+                SyntheticMessage(1, "/admin add 2"),
+                SyntheticMessage(2, "/login"),
+                SyntheticMessage(2, "https://t.me/c/3664590902/1"),
+            ):
+                client.dispatcher.updates_queue.put_nowait((msg, {}, {}))
+                await asyncio.sleep(0.05)
+            return client
+
+        async def stop(client):
+            client.is_connected = False
+            await client.dispatcher.stop()
+
+        async def fake_send(client, chat_id, text, **kwargs):
+            sends.append((chat_id, text))
+            if len(sends) >= 4:
+                done.set()
+
+        async def fake_idle():
+            await asyncio.wait_for(done.wait(), timeout=5)
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(str(Path(directory) / "queue.sqlite"))
+            store.set("bots", {"examplebot": [111, -1001234567892]})
+            store.set("selected", "examplebot")
+            store.set(
+                "routes",
+                {
+                    "sources": [],
+                    "dest": -1001234567891,
+                    "bindings": {"examplebot": [111, -1001234567892]},
+                    "position": "after",
+                },
+            )
+            store.sql.close()
+            env = {
+                "API_ID": "123",
+                "API_HASH": "synthetic",
+                "BOT_TOKEN": "synthetic",
+                "OWNER_ID": "1",
+                "DATA_DIR": directory,
+            }
+            with (
+                patch.dict(os.environ, env, clear=True),
+                patch.object(app, "UserSession", return_value=Session()),
+                patch.object(Client, "start", start),
+                patch.object(Client, "stop", stop),
+                patch.object(Client, "send_message", fake_send),
+                patch.object(app, "idle", fake_idle),
+            ):
+                await app.main()
+
+        startup = [m for m in sends if m[0] == 1 and "Bot restarted and is now online" in m[1]]
+        replies = [m for m in sends if "Bot restarted and is now online" not in m[1]]
+        self.assertEqual(len(startup), 1)
+        self.assertEqual(replies[0], (1, "Authorized admin added: 2"))
+        self.assertEqual(replies[1], (2, "owner only"))
+        self.assertEqual(replies[2][0], 2)
+        self.assertIn("#1", replies[2][1])
+        self.assertIn("Auto-added source(s): -1003664590902", replies[2][1])
