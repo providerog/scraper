@@ -1178,6 +1178,113 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
                 expected_dhashes={"0": [dh, list(sz)]},
             )
 
+    async def test_out_of_order_uploaded_ids_and_peer_id_recovery(self):
+        from pyrogram import errors
+        from worker import Worker
+
+        src, dest, db = -1009000000001, -1009000000002, -1009000000003
+
+        class PeerFakeBot:
+            def __init__(self):
+                self.resolved = False
+                self.got_users = []
+
+            async def get_chat(self, c):
+                return Obj(id=c, type=enums.ChatType.CHANNEL, has_protected_content=False)
+
+            async def get_users(self, username):
+                self.got_users.append(username)
+                self.resolved = True
+                return Obj(id=555, is_bot=True, username="meloni_robot")
+
+            async def get_chat_member(self, c, u):
+                if c == db and u == 555 and not self.resolved:
+                    raise errors.PeerIdInvalid()
+                return Obj(
+                    status=enums.ChatMemberStatus.ADMINISTRATOR,
+                    privileges=Obj(can_post_messages=True),
+                    user=Obj(is_bot=True, id=u, username="meloni_robot"),
+                )
+
+            async def send_media_group(self, c, parts):
+                # Simulate Telegram/Pyrofork returning album IDs out of order: [102, 101].
+                return [
+                    types.Message(
+                        id=102,
+                        chat=types.Chat(id=c, type=enums.ChatType.CHANNEL),
+                        video=Obj(file_id="up2", file_unique_id="u2", duration=10, width=640, height=360),
+                    ),
+                    types.Message(
+                        id=101,
+                        chat=types.Chat(id=c, type=enums.ChatType.CHANNEL),
+                        video=Obj(file_id="up1", file_unique_id="u1", duration=10, width=640, height=360),
+                    ),
+                ]
+
+        class FakeUser:
+            is_connected = True
+            is_initialized = True
+
+            async def get_chat(self, c):
+                return Obj(id=c, type=enums.ChatType.CHANNEL, has_protected_content=False)
+
+            async def get_chat_member(self, c, u):
+                return Obj(status=enums.ChatMemberStatus.MEMBER)
+
+            async def get_chat_history(self, c, limit=1):
+                if False:
+                    yield None
+
+            async def download_media(self, m, file_name):
+                Path(file_name).write_bytes(b"v-" + str(m.id).encode())
+                return file_name
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(str(Path(tmp) / "queue.sqlite"))
+            self.addCleanup(store.sql.close)
+            with patch.dict(os.environ, self.env, clear=True):
+                cfg = app.settings()
+            app.set_routes(store, cfg, sources=[src])
+            app.command(store, cfg, f"/filebot add @Meloni_robot {db} {dest}", 555)
+            bot = PeerFakeBot()
+            worker = Worker(bot, store, cfg, Obj(client=FakeUser()))
+            j = {
+                "id": 32,
+                "src": src,
+                "mid": 1,
+                "members": [1, 2],
+                "bot": "meloni_robot",
+                "uid": 555,
+                "db": db,
+                "dest": dest,
+                "position": "after",
+                "uploads": [],
+                "published": [],
+                "token": None,
+                "link": None,
+                "digest": "abc",
+            }
+            store.save(j, "Queued")
+            await worker.check(j)
+            self.assertEqual(bot.got_users, ["meloni_robot"])
+
+            items = [
+                types.Message(
+                    id=1,
+                    chat=types.Chat(id=src, type=enums.ChatType.CHANNEL),
+                    video=Obj(file_id="s1", file_unique_id="su1", duration=10, width=640, height=360),
+                ),
+                types.Message(
+                    id=2,
+                    chat=types.Chat(id=src, type=enums.ChatType.CHANNEL),
+                    video=Obj(file_id="s2", file_unique_id="su2", duration=10, width=640, height=360),
+                ),
+            ]
+            await worker.upload_from_user(j, items, media_only=True)
+            self.assertEqual(j["uploads"], [101, 102])
+            self.assertEqual(j["upload_order"], [1, 0])
+            self.assertEqual([x[1] for x in j["uploaded_identity"]], ["u1", "u2"])
+
     def test_prepare_bot_session_persists_and_invalidates_on_token_change(self):
         with tempfile.TemporaryDirectory() as tmp:
             data_dir = Path(tmp)

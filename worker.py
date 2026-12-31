@@ -112,7 +112,12 @@ class Worker:
             if cid == j["db"]:
                 require(not chat.has_protected_content, "protected channel")
             await self.admin(cid, "me")
-        bot = await self.admin(j["db"], j["uid"])
+        try:
+            bot = await self.admin(j["db"], j["uid"])
+        except errors.PeerIdInvalid:
+            resolved = await self.tg.get_users(j["bot"])
+            require(resolved and resolved.id == j["uid"], "Corning identity mismatch")
+            bot = await self.admin(j["db"], j["uid"])
         require(
             bot.is_bot
             and bot.id == j["uid"]
@@ -197,7 +202,11 @@ class Worker:
         if saved and any(
             saved.get("bot") == b and saved.get("payload") == p for b, p in bot_links
         ):
-            raw_msgs = await source.get_messages(saved["chat"], saved["mids"], replies=0)
+            try:
+                raw_msgs = await source.get_messages(saved["chat"], saved["mids"], replies=0)
+            except errors.PeerIdInvalid:
+                await source.get_users(saved["bot"])
+                raw_msgs = await source.get_messages(saved["chat"], saved["mids"], replies=0)
             media_items = raw_msgs if isinstance(raw_msgs, list) else [raw_msgs]
             media_chat = saved["chat"]
             identity(media_items, media_chat, allow_protected=True)
@@ -420,7 +429,10 @@ class Worker:
             )
             require(identity(sent, chat) == expected)
         ids = [m.id for m in sent]
-        require(ids == sorted(set(ids)) and min(ids) > 0)
+        if len(ids) == len(set(ids)) and ids and min(ids) > 0 and ids != sorted(ids):
+            sent = sorted(sent, key=lambda m: m.id)
+            ids = [m.id for m in sent]
+        require(ids == sorted(set(ids)) and ids and min(ids) > 0, f"invalid uploaded IDs: {ids}")
         j[field] = ids
         self.store.save(
             j, "Published" if publish else "Processing", uploaded=not publish
@@ -474,6 +486,7 @@ class Worker:
             except (Invalid, errors.FloodWait, errors.BadRequest, errors.Forbidden):
                 j.pop("transfer_hashes", None)
                 j.pop("transfer_dhashes", None)
+                j.pop("upload_order", None)
                 self.store.save(j, "Processing", "upload rejected")
                 raise
             uploaded_identity = identity(sent, j["db"])
@@ -494,8 +507,31 @@ class Worker:
                 types_ok,
                 f"uploaded media type mismatch (expected {expected_kinds}, got {actual_kinds})",
             )
+            # Telegram/Pyrofork can return album updates out of message-ID order; sort consistently.
+            raw_ids = [message.id for message in sent]
+            require(
+                raw_ids and len(raw_ids) == len(set(raw_ids)) and min(raw_ids) > 0,
+                f"invalid uploaded IDs: {raw_ids}",
+            )
+            order = sorted(range(len(sent)), key=lambda i: sent[i].id)
+            if order != list(range(len(sent))):
+                sent = [sent[i] for i in order]
+                uploaded_identity = [uploaded_identity[i] for i in order]
+                hashes = [hashes[i] for i in order]
+                transfer_dhashes = {
+                    str(new_i): transfer_dhashes[str(old_i)]
+                    for new_i, old_i in enumerate(order)
+                    if str(old_i) in transfer_dhashes
+                }
+                j["transfer_hashes"] = hashes
+                if transfer_dhashes:
+                    j["transfer_dhashes"] = transfer_dhashes
+                else:
+                    j.pop("transfer_dhashes", None)
+                j["upload_order"] = order
+            else:
+                j.pop("upload_order", None)
             ids = [message.id for message in sent]
-            require(ids == sorted(set(ids)) and min(ids) > 0, "invalid uploaded IDs")
             j["uploads"] = ids
             j["uploaded_identity"] = uploaded_identity
             self.store.save(j, "Processing", uploaded=True)
@@ -523,6 +559,7 @@ class Worker:
             require(not j["link"] and not j.get("approved"))
             j.pop("transfer_hashes", None)
             j.pop("transfer_dhashes", None)
+            j.pop("upload_order", None)
             j.pop("uploaded_identity", None)
             has_db_photo = any(
                 media(m, allow_protected=True)[0] == "photo" for m in items
@@ -552,13 +589,19 @@ class Worker:
         require([m.id for m in stored] == ids)
         if j.get("transfer_hashes") is not None:
             require(identity(stored, j["db"]) == j.get("uploaded_identity"))
+            upload_order = j.get("upload_order")
+            check_items = (
+                [items[i] for i in upload_order]
+                if upload_order and len(upload_order) == len(items)
+                else items
+            )
             await verify_hashes(
                 self.tg,
                 stored,
                 j["transfer_hashes"],
                 temp_prefix(getattr(self.user_session, "directory", None)),
                 source_client=self.source_client(),
-                source_messages=items,
+                source_messages=check_items,
                 expected_dhashes=j.get("transfer_dhashes"),
             )
         else:
@@ -660,13 +703,19 @@ class Worker:
                 types_ok,
                 f"DB media type mismatch (expected {[x[0] for x in expected]}, got {[x[0] for x in actual]})",
             )
+            upload_order = j.get("upload_order")
+            check_items = (
+                [items[i] for i in upload_order]
+                if upload_order and len(upload_order) == len(items)
+                else items
+            )
             await verify_hashes(
                 self.tg,
                 stored,
                 j["transfer_hashes"],
                 temp_prefix(getattr(self.user_session, "directory", None)),
                 source_client=self.source_client(),
-                source_messages=items,
+                source_messages=check_items,
                 expected_dhashes=j.get("transfer_dhashes"),
             )
             j["uploaded_identity"] = actual
@@ -689,7 +738,7 @@ class Worker:
                     reason = f"FloodWait ({exc.value}s)"
                 else:
                     reason = type(exc).__name__
-                if isinstance(exc, TypeError):
+                if isinstance(exc, (TypeError, errors.PeerIdInvalid, errors.BadRequest)):
                     frame = traceback.extract_tb(exc.__traceback__)[-1]
                     reason += f" ({Path(frame.filename).name}:{frame.lineno}, {frame.name})"
                 if j["status"] in ("Uploading", "Publishing"):
