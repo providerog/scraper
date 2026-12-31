@@ -1058,6 +1058,56 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(session_file.exists())
             self.assertFalse(journal_file.exists())
 
+    def test_batch_range_command_and_menu_update(self):
+        from mapping import Invalid
+        from queue_store import expand_batch_links
+
+        links = expand_batch_links(
+            "https://t.me/c/1234567890/4743",
+            "https://t.me/c/1234567890/4799",
+        )
+        self.assertEqual(len(links), 57)
+        self.assertEqual(links[0], "https://t.me/c/1234567890/4743")
+        self.assertEqual(links[-1], "https://t.me/c/1234567890/4799")
+
+        # Reversed order auto-swaps cleanly.
+        self.assertEqual(
+            expand_batch_links(
+                "https://t.me/c/1234567890/5", "https://t.me/c/1234567890/3"
+            ),
+            [
+                "https://t.me/c/1234567890/3",
+                "https://t.me/c/1234567890/4",
+                "https://t.me/c/1234567890/5",
+            ],
+        )
+
+        # Different channels or oversized range rejected.
+        with self.assertRaises(Invalid):
+            expand_batch_links(
+                "https://t.me/c/1234567890/1", "https://t.me/c/9999999999/5"
+            )
+        with self.assertRaises(Invalid):
+            expand_batch_links(
+                "https://t.me/c/1234567890/1", "https://t.me/c/1234567890/600"
+            )
+
+        # /batch works with newlines too and summarizes large queues concisely.
+        app.command(self.store, self.cfg, "/filebot add @ExampleBot -1001234567892", 111)
+        app.command(self.store, self.cfg, "/filebot use @ExampleBot")
+        res = app.command(
+            self.store,
+            self.cfg,
+            "/batch\nhttps://t.me/c/1234567890/4743\nhttps://t.me/c/1234567890/4799",
+        )
+        self.assertEqual(res, "Queued 57 jobs (#1–#57)")
+        self.assertEqual(len(self.store.find("Queued")), 57)
+
+        cmds = {c.command for c in app.bot_commands_menu()}
+        self.assertIn("batch", cmds)
+        self.assertNotIn("confirm", cmds)
+        self.assertNotIn("preview", cmds)
+
     def test_source_ids_from_links_and_startup_message(self):
         self.assertEqual(
             app.source_ids_from_links(

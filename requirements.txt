@@ -1,4 +1,5 @@
 pyrofork==2.3.69
+tgcrypto==1.2.5
 cryptography==46.0.7
 qrcode[pil]==8.2
 pillow==13.0.0; python_version >= "3.11"

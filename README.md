@@ -51,9 +51,8 @@ Keep `.env` and `data/` out of Git.
 - `/filebot use @BotUsername` | `/filebot list` | `/filebot remove @BotUsername` | `/filebot off`
 - `/source add|remove -100CHANNEL_ID` — manually manage sources (optional; sending a post link auto-adds accessible sources)
 - `/position before|after` — where to place the Corning link if the caption has no old link (or when `caption=keep`)
-- `https://t.me/c/1234567890/42` — submit 1–50 post links
-- `/preview` — resend pending preview (in `preview` mode)
-- `/confirm ID` — approve preview job for publishing (in `preview` mode)
+- `https://t.me/c/1234567890/42` — submit 1–50 post links (auto-publishes with no confirmation prompt)
+- `/batch <first_link> <last_link>` — queue an inclusive range of up to 500 posts from the same channel (works on one line or across lines)
 - `/queue` | `/queue done` | `/queue pause` | `/queue resume` | `/queue cancel` | `/queue discard`
 - `/queue resolve ID` | `/queue resolve ID retry` | `/queue resolve ID cancel` | `/queue resolve ID upload DB_MESSAGE_ID [...]`
 

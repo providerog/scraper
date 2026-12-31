@@ -126,14 +126,14 @@ class Store:
             "DB messages already belong to an upload receipt",
         )
 
-    def enqueue(self, links, config):
+    def enqueue(self, links, config, *, max_links=50):
         require(config.dest is not None, "set /destination first")
         require(config.sources, "set /source or send a valid link first")
         bot = self.get("selected")
         require(bot in self.get("bots", {}), "use /filebot use first")
         uid, db = self.get("bots")[bot]
         require(config.bindings.get(bot) == [uid, db], "binding changed")
-        require(1 <= len(links) <= 50, "send 1–50 links")
+        require(1 <= len(links) <= max_links, f"send 1–{max_links} links")
         posts = []
         for url in links:
             match = LINK.fullmatch(url)
@@ -163,4 +163,26 @@ class Store:
             }
             self.save(j, "Queued")
             result.append(f"#{j['id']}")
+        if len(result) > 20:
+            return f"Queued {len(result)} jobs ({result[0]}–{result[-1]})"
         return " ".join(result)
+
+
+def expand_batch_links(first_url, last_url, *, max_count=500):
+    """Expand two private channel post links from the same channel into an inclusive range of URLs."""
+    m1 = LINK.fullmatch(first_url.strip())
+    m2 = LINK.fullmatch(last_url.strip())
+    require(
+        m1 and m2,
+        "Use /batch https://t.me/c/1234567890/10 https://t.me/c/1234567890/50",
+    )
+    ch1, id1 = map(int, m1.groups())
+    ch2, id2 = map(int, m2.groups())
+    require(ch1 == ch2, "Both batch links must be from the same channel")
+    start, end = (id1, id2) if id1 <= id2 else (id2, id1)
+    count = end - start + 1
+    require(
+        1 <= count <= max_count,
+        f"Batch range is {count} posts; max {max_count} supported per /batch",
+    )
+    return [f"https://t.me/c/{ch1}/{mid}" for mid in range(start, end + 1)]

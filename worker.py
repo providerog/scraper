@@ -103,7 +103,7 @@ class Worker:
             "Corning identity mismatch",
         )
 
-    async def fetch_from_bot(self, bot_username, payload, *, timeout=20, settle=2.5):
+    async def fetch_from_bot(self, bot_username, payload, *, timeout=20, settle=1.2):
         """Send /start <payload> to an old file-sharing bot via user session and collect returned media."""
         source = self.source_client()
         require(
@@ -132,7 +132,7 @@ class Worker:
         last_found_at = None
         found = {}
         while loop.time() < deadline:
-            await asyncio.sleep(1.5)
+            await asyncio.sleep(0.5)
             new_this_poll = False
             async for m in source.get_chat_history(bot_username, limit=30):
                 if m.id <= last_id:

@@ -17,7 +17,7 @@ from pyrogram import Client, enums, errors, filters, idle, types
 
 from mapping import Invalid, require
 from media_transfer import clear_interrupted_downloads
-from queue_store import ACTIVE, LINK, Store
+from queue_store import ACTIVE, LINK, Store, expand_batch_links
 from user_session import UserSession
 from worker import Worker, summary
 
@@ -38,7 +38,7 @@ def login_qr_image(token):
 BUTTON_COMMANDS = {
     "▸ sᴇᴛᴛɪɴɢs": "/settings",
     "▸ ǫᴜᴇᴜᴇ": "/queue",
-    "▸ ᴘʀᴇᴠɪᴇᴡ": "/preview",
+    "▸ ʙᴀᴛᴄʜ": "/batch",
     "▸ ғɪʟᴇʙᴏᴛs": "/filebot list",
     "◈ ʟᴏɢɪɴ": "/login",
     "↻ ᴜᴘᴅᴀᴛᴇ": "/update",
@@ -52,7 +52,7 @@ def menu_keyboard(is_owner=True):
             types.InlineKeyboardButton("▸ ǫᴜᴇᴜᴇ", callback_data="queue:refresh"),
         ],
         [
-            types.InlineKeyboardButton("▸ ᴘʀᴇᴠɪᴇᴡ", callback_data="preview:show"),
+            types.InlineKeyboardButton("▸ ʙᴀᴛᴄʜ", callback_data="batch:help"),
             types.InlineKeyboardButton("▸ ғɪʟᴇʙᴏᴛs", callback_data="filebot:list"),
         ],
     ]
@@ -214,10 +214,9 @@ def markup_for_command(store, text, is_owner=True):
 def bot_commands_menu():
     return [
         types.BotCommand("start", "Open inline control menu"),
+        types.BotCommand("batch", "Queue a range of posts (first last)"),
         types.BotCommand("settings", "Show routes and settings"),
         types.BotCommand("queue", "View active queue"),
-        types.BotCommand("preview", "Resend pending preview"),
-        types.BotCommand("confirm", "Approve preview by job ID"),
         types.BotCommand("mode", "Switch auto or preview mode"),
         types.BotCommand("caption", "Switch replace, link, or keep caption"),
         types.BotCommand("destination", "Set destination channel"),
@@ -379,8 +378,8 @@ def command(store, cfg, text, resolved_bot=None, actor_id=None):
     if cmd == "/start":
         return (
             "/login • /login qr • /logout • /settings • /source • /destination • "
-            "/position • /mode • /caption • /filebot • /queue • /preview • /admin • /update\n"
-            "Send private post links directly — media uploads to DB and destination gets caption text with new Corning link."
+            "/position • /mode • /caption • /filebot • /queue • /batch • /admin • /update\n"
+            "Send private post links directly (auto-publishes without confirm) or use /batch <first_link> <last_link>."
         )
     if cmd == "/mode":
         require(
@@ -551,6 +550,12 @@ def command(store, cfg, text, resolved_bot=None, actor_id=None):
         else:
             raise Invalid("unknown command or bot")
         return command(store, cfg, "/filebot list")
+    if cmd == "/batch":
+        require(
+            len(args) == 2,
+            "Use /batch https://t.me/c/1234567890/10 https://t.me/c/1234567890/50",
+        )
+        return store.enqueue(expand_batch_links(args[0], args[1]), cfg, max_links=500)
     if cmd not in ("/queue", "/preview", "/confirm"):
         return store.enqueue([cmd, *args], cfg)
     jobs = store.find(*ACTIVE)
@@ -636,6 +641,11 @@ async def main():
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     store = Store(path / "queue.sqlite")
     load_routes(store, cfg)
+    store.set("mode", "auto")
+    cfg.mode = "auto"
+    for pending_job in store.find("Link generated"):
+        pending_job["approved"] = True
+        store.save(pending_job, "Queued")
     api_id = int(os.environ["API_ID"])
     bot_token = os.environ["BOT_TOKEN"]
     prepare_bot_session(path, api_id, bot_token)
@@ -811,14 +821,21 @@ async def main():
                 if response is not None:
                     await notify(response, chat_id=actor)
                     return
+                auto_links = (
+                    parts[1:]
+                    if parts
+                    and parts[0].lower().split("@", 1)[0] == "/batch"
+                    and len(parts) == 3
+                    else parts
+                    if parts and not parts[0].startswith("/") and 1 <= len(parts) <= 50
+                    else None
+                )
                 if (
-                    parts
-                    and not parts[0].startswith("/")
+                    auto_links
                     and cfg.dest is not None
                     and store.get("selected") in store.get("bots", {})
-                    and 1 <= len(parts) <= 50
                 ):
-                    sources_in_links = source_ids_from_links(parts)
+                    sources_in_links = source_ids_from_links(auto_links)
                     if sources_in_links:
                         reserved = {cfg.dest, *(db for _, db in cfg.bindings.values())}
                         new_sources = [s for s in sources_in_links if s not in cfg.sources]
@@ -920,6 +937,11 @@ async def main():
                     response = command(store, cfg, "/start", actor_id=actor)
                     await query.answer("Menu")
                     await edit_panel(query, response, menu_keyboard(is_owner=is_owner))
+                elif data == "batch:help":
+                    await query.answer(
+                        "Use /batch <first_link> <last_link> (max 500 posts)",
+                        show_alert=True,
+                    )
                 elif data == "preview:show":
                     jobs = store.find(*ACTIVE)
                     if jobs and jobs[0]["status"] == "Link generated" and jobs[0].get("link"):
@@ -1076,7 +1098,7 @@ async def main():
                                 store.set("update", {})
                 except Exception as exc:  # noqa: BLE001 - keep queue alive after notification errors
                     print("Notification failed:", type(exc).__name__, flush=True)
-            await asyncio.sleep(1)
+            await asyncio.sleep(0.05 if result else 0.5)
 
     async def health():
         while client.is_connected:
