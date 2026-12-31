@@ -282,17 +282,67 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
         parsed = await utils.parse_messages(None, msg_list)
         self.assertEqual(parsed, [])
 
-    async def test_auto_publish_link_only_single_and_album(self):
+    async def test_auto_publish_replace_and_link_modes(self):
+        from mapping import replace_links_in_caption
         from worker import Worker
 
         src, dest, db = -1001234567890, -1001234567891, -1001234567892
         url = "https://t.me/c/1234567890/"
+
+        # Unit checks for replace_links_in_caption (emoji UTF-16 offsets, raw URL, TEXT_LINK, no link, empty).
+        new_link = "https://t.me/examplebot?start=NEW"
+        m_mixed = types.Message(
+            id=1,
+            chat=types.Chat(id=src, type=enums.ChatType.CHANNEL),
+            caption="🔥 Watch: https://t.me/oldbot?start=OLD. Click!",
+            caption_entities=[
+                types.MessageEntity(
+                    type=enums.MessageEntityType.URL, offset=10, length=29
+                ),
+                types.MessageEntity(
+                    type=enums.MessageEntityType.TEXT_LINK,
+                    offset=41,
+                    length=6,
+                    url="https://example.com/old",
+                ),
+            ],
+        )
+        replaced_text, replaced_ents = replace_links_in_caption([m_mixed], new_link)
+        self.assertEqual(replaced_text, f"🔥 Watch: {new_link}. Click!")
+        self.assertEqual(len(replaced_ents), 1)
+        self.assertEqual(replaced_ents[0].type, enums.MessageEntityType.TEXT_LINK)
+        self.assertEqual(replaced_ents[0].url, new_link)
+        u16_click = replaced_text.encode("utf-16-le")[
+            replaced_ents[0].offset * 2 : (replaced_ents[0].offset + replaced_ents[0].length) * 2
+        ].decode("utf-16-le")
+        self.assertEqual(u16_click, "Click!")
+
+        m_nolink = types.Message(
+            id=2,
+            chat=types.Chat(id=src, type=enums.ChatType.CHANNEL),
+            caption="Fresh post",
+        )
+        self.assertEqual(
+            replace_links_in_caption([m_nolink], new_link, "after")[0],
+            f"Fresh post\n\n{new_link}",
+        )
+        self.assertEqual(
+            replace_links_in_caption([m_nolink], new_link, "before")[0],
+            f"{new_link}\n\nFresh post",
+        )
+        m_empty = types.Message(
+            id=3,
+            chat=types.Chat(id=src, type=enums.ChatType.CHANNEL),
+            caption="",
+        )
+        self.assertEqual(replace_links_in_caption([m_empty], new_link)[0], new_link)
 
         class FakeTG:
             def __init__(self, album=False):
                 self.album = album
                 self.store = {}
                 self.sent_args = []
+                self.text_posts = []
 
             async def get_chat(self, c):
                 return Obj(id=c, type=enums.ChatType.CHANNEL, has_protected_content=False)
@@ -323,13 +373,13 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
 
             async def get_messages(self, c, i, replies=0):
                 if c == src:
-                    return self.msg(c, i, f"vid-{i}", "Original Source Caption")
+                    return self.msg(c, i, f"vid-{i}", "Movie Link: https://t.me/oldbot?start=OLD")
                 return [self.store[c, k] for k in i]
 
             async def get_media_group(self, c, i):
                 return [
-                    self.msg(c, 1, "vid-1", "Album Caption 1"),
-                    self.msg(c, 2, "vid-2", "Album Caption 2"),
+                    self.msg(c, 1, "vid-1", "Album: https://t.me/oldbot?start=OLD1"),
+                    self.msg(c, 2, "vid-2", ""),
                 ]
 
             async def send_cached_media(self, c, file_id, **kwargs):
@@ -349,6 +399,16 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
                     out.append(self.store[c, mid])
                 return out
 
+            async def send_message(self, c, text, **kwargs):
+                self.text_posts.append((c, text, kwargs))
+                mid = 501 + len(self.text_posts)
+                return types.Message(
+                    id=mid,
+                    chat=types.Chat(id=c, type=enums.ChatType.CHANNEL),
+                    text=text,
+                )
+
+        # Default mode=auto + caption_mode=replace: media-only in DB, text-only with replaced link in DEST.
         for is_album in (False, True):
             with tempfile.TemporaryDirectory() as tmp:
                 store = Store(str(Path(tmp) / "queue.sqlite"))
@@ -356,7 +416,7 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
                 with patch.dict(os.environ, self.env, clear=True):
                     cfg = app.settings()
                 self.assertEqual(cfg.mode, "auto")
-                self.assertEqual(cfg.caption_mode, "link")
+                self.assertEqual(cfg.caption_mode, "replace")
                 app.command(store, cfg, f"/filebot add @ExampleBot {db}", 111)
                 app.command(store, cfg, "/filebot use @ExampleBot")
                 tg = FakeTG(album=is_album)
@@ -365,17 +425,38 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
                 res = await worker.tick()
                 self.assertIn("Published", res)
                 self.assertIn("https://t.me/examplebot?start=", res)
-                dest_sends = [s for s in tg.sent_args if s[0] == dest]
                 db_sends = [s for s in tg.sent_args if s[0] == db]
-                self.assertTrue(db_sends[0][2]["caption"].startswith("Original" if not is_album else "Album"))
-                self.assertTrue(dest_sends[0][2]["caption"].startswith("https://t.me/examplebot?start="))
-                self.assertEqual(dest_sends[0][2]["caption_entities"], [])
+                dest_media_sends = [s for s in tg.sent_args if s[0] == dest]
+                self.assertEqual(dest_media_sends, [])
+                self.assertTrue(all(s[2]["caption"] == "" for s in db_sends))
                 if not is_album:
-                    self.assertIsNone(dest_sends[0][2]["reply_markup"])
-                    self.assertEqual(dest_sends[0][1], "vid-1")
-                else:
-                    self.assertEqual([s[1] for s in dest_sends], ["vid-1", "vid-2"])
-                    self.assertEqual(dest_sends[1][2]["caption"], "")
+                    self.assertIsNone(db_sends[0][2]["reply_markup"])
+                self.assertEqual(len(tg.text_posts), 1)
+                self.assertEqual(tg.text_posts[0][0], dest)
+                self.assertNotIn("oldbot", tg.text_posts[0][1])
+                self.assertIn("https://t.me/examplebot?start=", tg.text_posts[0][1])
+                self.assertTrue(
+                    tg.text_posts[0][1].startswith("Album: " if is_album else "Movie Link: ")
+                )
+
+        # Optional caption_mode=link still publishes exact media + link-only caption.
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(str(Path(tmp) / "queue.sqlite"))
+            self.addCleanup(store.sql.close)
+            with patch.dict(os.environ, self.env, clear=True):
+                cfg = app.settings()
+            app.command(store, cfg, f"/filebot add @ExampleBot {db}", 111)
+            app.command(store, cfg, "/filebot use @ExampleBot")
+            app.command(store, cfg, "/caption link")
+            tg = FakeTG(album=False)
+            worker = Worker(tg, store, cfg)
+            store.enqueue([url + "1"], cfg)
+            res = await worker.tick()
+            self.assertIn("Published", res)
+            dest_sends = [s for s in tg.sent_args if s[0] == dest]
+            self.assertEqual(len(dest_sends), 1)
+            self.assertEqual(len(tg.text_posts), 0)
+            self.assertTrue(dest_sends[0][2]["caption"].startswith("https://t.me/examplebot?start="))
 
     def test_source_ids_from_links_and_startup_message(self):
         self.assertEqual(

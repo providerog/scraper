@@ -1,10 +1,10 @@
 # Corning Media Automation (`scraper`)
 
-Standalone Telegram controller for an owner, authorized admins, and one or more already-deployed Corning bots. By default (`mode=auto`, `caption=link`), it fetches posts from source channels, uploads the exact untouched media to the Corning bot's database channel, strips all original captions/buttons, and immediately publishes the exact same media to the destination channel with **only the Corning fileshare link**.
+Standalone Telegram controller for an owner, authorized admins, and one or more already-deployed Corning bots. By default (`mode=auto`, `caption=replace`), it fetches posts from source channels, uploads **only the exact untouched media** (no caption, no buttons) to the Corning bot's database channel, generates the shareable Corning link, replaces old links inside the original caption text with the new Corning link, and publishes **that caption text only (no media)** to the destination channel.
 
 ## Features
 
-- **Auto-publish + link-only destination (default):** Send a link → bot scrapes source → uploads untouched media to Corning DB (SHA-256 verified) → generates Corning fileshare link → strips all original caption & buttons → publishes directly to destination with **only the link**. Switch anytime via `/mode auto|preview` and `/caption link|keep` (or inline buttons in Settings).
+- **Media-only DB + text-only destination with replaced links (default):** Send a link → bot scrapes source → uploads **only exact media** to Corning DB (SHA-256 verified) → generates Corning link → replaces old URLs / `text_link` entities in the caption with the new Corning link → publishes **text-only** post to destination (no duplicate media). Switch anytime via `/mode auto|preview` and `/caption replace|link|keep` (or inline buttons in Settings).
 - **Auto-source fetch:** Set `/destination` and `/filebot use`, then send private post links (`https://t.me/c/<channel>/<msg_id>`, 1–50 links). Accessible source channels are verified and saved automatically without running `/source add` first.
 - **Owner-managed admins:** Authorize or revoke trusted user IDs dynamically (no restart required) with `/admin add|remove|list|clear`. Sensitive actions (`/admin`, `/login`, `/logout`, `/update`) remain strictly owner-only.
 - **Startup / restart alerts:** Whenever the bot starts or restarts, it notifies `OWNER_ID` with bot username, timestamp (IST), user session status, mode/caption, queue summary, sources count, destination, active filebot, and admin count.
@@ -45,12 +45,12 @@ Keep `.env` and `data/` out of Git.
 - `/start` — help summary and inline menu
 - `/settings` — current routes, destination, mode, caption mode, position, filebots, admin count
 - `/mode auto|preview` — `auto` (default) publishes straight to destination; `preview` waits for `/confirm ID`
-- `/caption link|keep` — `link` (default) posts only the Corning link on destination; `keep` keeps original caption/buttons
+- `/caption replace|link|keep` — `replace` (default) uploads media-only to DB and sends text-only caption with old links replaced to destination; `link` sends media + link only; `keep` sends media + original caption + link
 - `/destination set -100CHANNEL_ID` — set destination channel (bot must be admin with post rights)
 - `/filebot add @BotUsername -100DATABASE_ID` — bind a Corning bot to its unprotected database channel
 - `/filebot use @BotUsername` | `/filebot list` | `/filebot remove @BotUsername` | `/filebot off`
 - `/source add|remove -100CHANNEL_ID` — manually manage sources (optional; sending a post link auto-adds accessible sources)
-- `/position before|after` — place generated Corning link before or after caption (when `caption=keep`)
+- `/position before|after` — where to place the Corning link if the caption has no old link (or when `caption=keep`)
 - `https://t.me/c/1234567890/42` — submit 1–50 post links
 - `/preview` — resend pending preview (in `preview` mode)
 - `/confirm ID` — approve preview job for publishing (in `preview` mode)

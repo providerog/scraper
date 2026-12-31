@@ -85,20 +85,32 @@ def media_options(kind, item, message):
     return options
 
 
-async def upload(client, chat, messages, paths, *, allow_source_protected=False):
+async def upload(
+    client,
+    chat,
+    messages,
+    paths,
+    *,
+    allow_source_protected=False,
+    media_only=False,
+):
     require(len(messages) == len(paths), "media count mismatch")
+    blank = {"caption": "", "caption_entities": []}
     if len(messages) == 1:
         message = messages[0]
         kind, item = media(message, allow_protected=allow_source_protected)
         method = getattr(client, "send_" + kind)
-        fields = caption(message, "", "after")
+        fields = dict(blank) if media_only else caption(message, "", "after")
+        if media_only:
+            from pyrogram import enums
+            fields["parse_mode"] = enums.ParseMode.DISABLED
         if kind == "document":
             fields["force_document"] = True
         return [
             await method(
                 chat,
                 paths[0],
-                reply_markup=buttons(message),
+                reply_markup=None if media_only else buttons(message),
                 **fields,
                 **media_options(kind, item, message),
             )
@@ -107,10 +119,14 @@ async def upload(client, chat, messages, paths, *, allow_source_protected=False)
     for message, path in zip(messages, paths, strict=True):
         kind, item = media(message, allow_protected=allow_source_protected)
         require(kind in ALBUM, "unsupported album")
+        fields = dict(blank) if media_only else caption(message, "", "after")
+        if media_only:
+            from pyrogram import enums
+            fields["parse_mode"] = enums.ParseMode.DISABLED
         parts.append(
             ALBUM[kind](
                 path,
-                **caption(message, "", "after"),
+                **fields,
                 **media_options(kind, item, message),
             )
         )

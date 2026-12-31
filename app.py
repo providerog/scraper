@@ -218,7 +218,7 @@ def bot_commands_menu():
         types.BotCommand("preview", "Resend pending preview"),
         types.BotCommand("confirm", "Approve preview by job ID"),
         types.BotCommand("mode", "Switch auto or preview mode"),
-        types.BotCommand("caption", "Switch link-only or keep caption"),
+        types.BotCommand("caption", "Switch replace, link, or keep caption"),
         types.BotCommand("destination", "Set destination channel"),
         types.BotCommand("filebot", "Manage Corning bots"),
         types.BotCommand("source", "Manually add or remove source"),
@@ -267,7 +267,7 @@ def startup_message(client, store, cfg, user_session):
     selected = store.get("selected") or "not set"
     admins_count = len(get_admins(store))
     mode = store.get("mode", getattr(cfg, "mode", "auto"))
-    caption_mode = store.get("caption_mode", getattr(cfg, "caption_mode", "link"))
+    caption_mode = store.get("caption_mode", getattr(cfg, "caption_mode", "replace"))
     lines = [
         f"Bot restarted and is now online ({bot_name}).",
         f"Time: {now}",
@@ -313,11 +313,11 @@ def settings():
         dest=dest,
         position=os.getenv("LINK_POSITION", "after").strip() or "after",
         mode=os.getenv("PUBLISH_MODE", "auto").strip() or "auto",
-        caption_mode=os.getenv("CAPTION_MODE", "link").strip() or "link",
+        caption_mode=os.getenv("CAPTION_MODE", "replace").strip() or "replace",
         owner=int(os.environ["OWNER_ID"].strip()),
     )
     require(cfg.mode in ("auto", "preview"), "invalid publish mode")
-    require(cfg.caption_mode in ("link", "keep"), "invalid caption mode")
+    require(cfg.caption_mode in ("replace", "link", "keep"), "invalid caption mode")
     validate_routes(cfg)
     return cfg
 
@@ -379,7 +379,7 @@ def command(store, cfg, text, resolved_bot=None, actor_id=None):
         return (
             "/login • /login qr • /logout • /settings • /source • /destination • "
             "/position • /mode • /caption • /filebot • /queue • /preview • /admin • /update\n"
-            "Send private post links directly — sources auto-fetch and posts publish link-only to destination."
+            "Send private post links directly — media uploads to DB and destination gets caption text with new Corning link."
         )
     if cmd == "/mode":
         require(
@@ -391,8 +391,8 @@ def command(store, cfg, text, resolved_bot=None, actor_id=None):
         return command(store, cfg, "/settings", actor_id=actor_id)
     if cmd == "/caption":
         require(
-            len(args) == 1 and args[0] in ("link", "keep"),
-            "Use /caption link|keep",
+            len(args) == 1 and args[0] in ("replace", "link", "keep"),
+            "Use /caption replace|link|keep",
         )
         store.set("caption_mode", args[0])
         cfg.caption_mode = args[0]
@@ -427,7 +427,7 @@ def command(store, cfg, text, resolved_bot=None, actor_id=None):
         return f"Admin removed: {uid}"
     if cmd == "/settings":
         mode = store.get("mode", getattr(cfg, "mode", "auto"))
-        caption_mode = store.get("caption_mode", getattr(cfg, "caption_mode", "link"))
+        caption_mode = store.get("caption_mode", getattr(cfg, "caption_mode", "replace"))
         return (
             f"Sources: {', '.join(map(str, sorted(cfg.sources))) or 'not set'}\n"
             f"Destination: {cfg.dest or 'not set'}\n"
@@ -437,7 +437,7 @@ def command(store, cfg, text, resolved_bot=None, actor_id=None):
             + "\n/source add|remove -100CHANNEL_ID (or just send a post link)"
             "\n/destination set -100CHANNEL_ID"
             "\n/filebot add @BotUsername -100DATABASE_ID"
-            "\n/mode auto|preview • /caption link|keep • /position before|after"
+            "\n/mode auto|preview • /caption replace|link|keep • /position before|after"
             "\n/admin add|remove USER_ID"
         )
     if cmd == "/source":
@@ -941,8 +941,9 @@ async def main():
                     await query.answer(f"Mode: {next_mode}")
                     await edit_panel(query, response, settings_keyboard(is_owner=is_owner))
                 elif data == "caption:toggle":
-                    current = store.get("caption_mode", getattr(cfg, "caption_mode", "link"))
-                    next_cap = "keep" if current == "link" else "link"
+                    order = ("replace", "link", "keep")
+                    current = store.get("caption_mode", getattr(cfg, "caption_mode", "replace"))
+                    next_cap = order[(order.index(current) + 1) % len(order)] if current in order else "replace"
                     response = command(store, cfg, f"/caption {next_cap}", actor_id=actor)
                     await query.answer(f"Caption: {next_cap}")
                     await edit_panel(query, response, settings_keyboard(is_owner=is_owner))

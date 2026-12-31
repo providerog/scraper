@@ -5,7 +5,15 @@ from pathlib import Path
 
 from pyrogram import enums, errors
 
-from mapping import Invalid, fingerprint, identity, link_for, require, send
+from mapping import (
+    Invalid,
+    fingerprint,
+    identity,
+    link_for,
+    require,
+    send,
+    send_text_post,
+)
 from media_transfer import download, temp_prefix, upload, verify_hashes
 from source_reader import SourceReader
 
@@ -143,31 +151,57 @@ class Worker:
         j.update(members=members, digest=digest)
         return items
 
-    async def write(self, j, items, publish=False, media_messages=None, *, link_only=False):
+    async def write(
+        self,
+        j,
+        items,
+        publish=False,
+        media_messages=None,
+        *,
+        link_only=False,
+        text_only=False,
+        media_only=False,
+    ):
         field, chat = ("published", j["dest"]) if publish else ("uploads", j["db"])
         self.store.save(j, "Publishing" if publish else "Uploading")
         try:
-            sent = await send(
-                self.tg,
-                chat,
-                items,
-                j["link"] if publish else "",
-                j["position"],
-                media_messages=media_messages,
-                allow_source_protected=self.source_client() is not self.tg,
-                link_only=publish and link_only,
-            )
+            if publish and text_only:
+                sent = await send_text_post(
+                    self.tg, chat, items, j["link"], j["position"]
+                )
+            else:
+                sent = await send(
+                    self.tg,
+                    chat,
+                    items,
+                    j["link"] if publish else "",
+                    j["position"],
+                    media_messages=media_messages,
+                    allow_source_protected=self.source_client() is not self.tg,
+                    link_only=publish and link_only,
+                    media_only=not publish and media_only,
+                )
         except (Invalid, errors.FloodWait, errors.BadRequest, errors.Forbidden):
             self.store.save(j, "Processing", "send rejected")
             raise
-        expected = (
-            identity(media_messages, j["db"])
-            if media_messages is not None
-            else identity(
-                items, j["src"], allow_protected=self.source_client() is not self.tg
+        if publish and text_only:
+            require(
+                len(sent) == 1
+                and sent[0]
+                and sent[0].chat
+                and sent[0].chat.id == chat
+                and sent[0].id > 0,
+                "invalid published text message",
             )
-        )
-        require(identity(sent, chat) == expected)
+        else:
+            expected = (
+                identity(media_messages, j["db"])
+                if media_messages is not None
+                else identity(
+                    items, j["src"], allow_protected=self.source_client() is not self.tg
+                )
+            )
+            require(identity(sent, chat) == expected)
         ids = [m.id for m in sent]
         require(ids == sorted(set(ids)) and min(ids) > 0)
         j[field] = ids
@@ -175,7 +209,7 @@ class Worker:
             j, "Published" if publish else "Processing", uploaded=not publish
         )
 
-    async def upload_from_user(self, j, items):
+    async def upload_from_user(self, j, items, *, media_only=False):
         require(self.source_client() is not self.tg, "User account is not connected")
         prefix = temp_prefix(getattr(self.user_session, "directory", None))
         with tempfile.TemporaryDirectory(prefix=prefix + "transfer-") as directory:
@@ -186,7 +220,12 @@ class Worker:
             self.store.save(j, "Uploading")
             try:
                 sent = await upload(
-                    self.tg, j["db"], items, paths, allow_source_protected=True
+                    self.tg,
+                    j["db"],
+                    items,
+                    paths,
+                    allow_source_protected=True,
+                    media_only=media_only,
                 )
             except (Invalid, errors.FloodWait, errors.BadRequest, errors.Forbidden):
                 j.pop("transfer_hashes", None)
@@ -210,16 +249,22 @@ class Worker:
     async def step(self, j):
         await self.check(j)
         items = await self.source(j)
+        mode = self.store.get("mode", getattr(self.cfg, "mode", "preview"))
+        caption_mode = self.store.get(
+            "caption_mode", getattr(self.cfg, "caption_mode", "keep")
+        )
+        is_replace = caption_mode == "replace"
+        link_only = caption_mode == "link"
         if not j["uploads"]:
             require(not j["link"] and not j.get("approved"))
             j.pop("transfer_hashes", None)
             j.pop("uploaded_identity", None)
             try:
-                await self.write(j, items)
+                await self.write(j, items, media_only=is_replace)
             except errors.BadRequest:
                 if self.source_client() is self.tg:
                     raise
-                await self.upload_from_user(j, items)
+                await self.upload_from_user(j, items, media_only=is_replace)
         self.store.receipt(j)
         ids = j["uploads"]
         stored = await self.tg.get_messages(j["db"], ids, replies=0)
@@ -244,27 +289,30 @@ class Worker:
             require((token, url) == (j["token"], j["link"]))
         else:
             j.update(token=token, link=url)
-        mode = self.store.get("mode", getattr(self.cfg, "mode", "preview"))
-        caption_mode = self.store.get(
-            "caption_mode", getattr(self.cfg, "caption_mode", "keep")
-        )
-        link_only = caption_mode == "link"
         if j.get("approved") or mode == "auto":
             await self.write(
-                j, items, True, media_messages=stored, link_only=link_only
+                j,
+                items,
+                True,
+                media_messages=stored,
+                link_only=link_only,
+                text_only=is_replace,
             )
             return
         self.store.save(j, "Processing")
-        await send(
-            self.tg,
-            self.cfg.owner,
-            items,
-            url,
-            j["position"],
-            media_messages=stored,
-            allow_source_protected=self.source_client() is not self.tg,
-            link_only=link_only,
-        )
+        if is_replace:
+            await send_text_post(self.tg, self.cfg.owner, items, url, j["position"])
+        else:
+            await send(
+                self.tg,
+                self.cfg.owner,
+                items,
+                url,
+                j["position"],
+                media_messages=stored,
+                allow_source_protected=self.source_client() is not self.tg,
+                link_only=link_only,
+            )
         self.store.save(j, "Link generated")
 
     async def recover_upload(self, j, ids):
@@ -286,10 +334,17 @@ class Worker:
             len(groups) == 1 and ((None in groups) == (len(ids) == 1)),
             "DB album membership mismatch",
         )
-        require(
-            [str(m.caption or "") for m in stored] == [str(m.caption or "") for m in items],
-            "DB captions differ from the source",
+        caption_mode = self.store.get(
+            "caption_mode", getattr(self.cfg, "caption_mode", "keep")
         )
+        db_captions = [str(m.caption or "") for m in stored]
+        source_captions = [str(m.caption or "") for m in items]
+        valid_captions = (
+            db_captions in ([""] * len(items), source_captions)
+            if caption_mode == "replace"
+            else db_captions == source_captions
+        )
+        require(valid_captions, "DB captions differ from the source")
         self.store.check_recovery(
             j, ids, [int(m.date.timestamp()) if m.date else None for m in stored]
         )
