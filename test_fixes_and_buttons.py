@@ -400,12 +400,12 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
         src, dest, db = -1001234567890, -1001234567891, -1001234567892
         url = "https://t.me/c/1234567890/"
 
-        # Unit checks for replace_links_in_caption (emoji UTF-16 offsets, raw ?start= URL, TEXT_LINK, preserve channel URL, no link, empty).
+        # Unit checks for replace_links_in_caption (emoji UTF-16 offsets, raw ?start= URL, TEXT_LINK, strip channel/promo URLs & mentions, no link, empty).
         new_link = "https://t.me/examplebot?start=NEW"
         m_mixed = types.Message(
             id=1,
             chat=types.Chat(id=src, type=enums.ChatType.CHANNEL),
-            caption="🔥 Watch: https://t.me/oldbot?start=OLD. Click!\nJoin: https://t.me/mychannel",
+            caption="🔥 Watch: https://t.me/oldbot?start=OLD. Click!\nJoin: https://t.me/mychannel\nBackup: @mybackup",
             caption_entities=[
                 types.MessageEntity(
                     type=enums.MessageEntityType.URL, offset=10, length=29
@@ -416,12 +416,17 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
                     length=6,
                     url="https://t.me/oldbot?start=OLD2",
                 ),
+                types.MessageEntity(
+                    type=enums.MessageEntityType.MENTION,
+                    offset=83,
+                    length=9,
+                ),
             ],
         )
         replaced_text, replaced_ents = replace_links_in_caption([m_mixed], new_link)
         self.assertEqual(
             replaced_text,
-            f"🔥 Watch: {new_link}. Click!\nJoin: https://t.me/mychannel",
+            f"🔥 Watch: {new_link}. Click!",
         )
         self.assertEqual(len(replaced_ents), 1)
         self.assertEqual(replaced_ents[0].type, enums.MessageEntityType.TEXT_LINK)
@@ -430,6 +435,23 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
             replaced_ents[0].offset * 2 : (replaced_ents[0].offset + replaced_ents[0].length) * 2
         ].decode("utf-16-le")
         self.assertEqual(u16_click, "Click!")
+
+        m_promo_tl = types.Message(
+            id=4,
+            chat=types.Chat(id=src, type=enums.ChatType.CHANNEL),
+            caption="Title\nJoin Channel\nhttps://t.me/oldbot?start=OLD",
+            caption_entities=[
+                types.MessageEntity(
+                    type=enums.MessageEntityType.TEXT_LINK,
+                    offset=6,
+                    length=12,
+                    url="https://t.me/mychannel",
+                ),
+            ],
+        )
+        tl_text, tl_ents = replace_links_in_caption([m_promo_tl], new_link)
+        self.assertEqual(tl_text, f"Title\n{new_link}")
+        self.assertEqual(tl_ents, [])
 
         m_nolink = types.Message(
             id=2,
@@ -722,7 +744,8 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(bot.dest_posts[0][0], dest)
             self.assertNotIn("HIPHUB_FAMP_BOT", bot.dest_posts[0][1])
             self.assertIn("https://t.me/examplebot?start=", bot.dest_posts[0][1])
-            self.assertIn("https://t.me/mychannel", bot.dest_posts[0][1])
+            self.assertNotIn("mychannel", bot.dest_posts[0][1])
+            self.assertNotIn("Join:", bot.dest_posts[0][1])
 
         # Gate case: old bot refuses / asks to join channel -> fails cleanly without uploading.
         with tempfile.TemporaryDirectory() as tmp:
@@ -967,12 +990,13 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(dest_file_id, "preview-photo")
             self.assertNotIn("HIPHUB_FAMP_BOT", dest_kwargs["caption"])
             self.assertIn("https://t.me/examplebot?start=", dest_kwargs["caption"])
-            self.assertIn("https://t.me/mychannel", dest_kwargs["caption"])
+            self.assertNotIn("mychannel", dest_kwargs["caption"])
+            self.assertNotIn("Join:", dest_kwargs["caption"])
             btns = dest_kwargs["reply_markup"].inline_keyboard
+            self.assertEqual(len(btns), 1)
             self.assertTrue(btns[0][0].url.startswith("https://t.me/examplebot?start="))
-            self.assertEqual(btns[1][0].url, "https://t.me/mychannel")
 
-        # 2. Protected/uncached preview photo fallback + button-only ?start= link (caption stays clean).
+        # 2. Protected/uncached preview photo fallback + button-only ?start= link (caption stays clean, promo button dropped).
         with tempfile.TemporaryDirectory() as tmp:
             store = Store(str(Path(tmp) / "queue.sqlite"))
             self.addCleanup(store.sql.close)
@@ -993,8 +1017,8 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
             up_kwargs = bot.dest_uploaded[0][2]
             self.assertEqual(up_kwargs["caption"], "🔥 Full video inside!")
             btns = up_kwargs["reply_markup"].inline_keyboard
+            self.assertEqual(len(btns), 1)
             self.assertTrue(btns[0][0].url.startswith("https://t.me/examplebot?start="))
-            self.assertEqual(btns[1][0].url, "https://t.me/mychannel")
 
         # 3. Multiple distinct old bot ?start= links fail closed cleanly.
         multi_post = make_src_msg(f"{old_link}\n{other_link}")

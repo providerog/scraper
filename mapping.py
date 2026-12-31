@@ -217,8 +217,58 @@ def extract_bot_start_links(messages, *, exclude_bot=None):
     return found
 
 
+_MENTION_PATTERN = re.compile(r"(?<!\w)@[A-Za-z0-9_]{4,32}")
+_PROMO_LEFTOVER_RE = re.compile(
+    r"^[\s\W_]*(?:(?:join|backup|channel|follow|subscribe|visit|promo|more|main|new|link|links|group|owner|contact|dm)(?:\s+(?:us|our|here|now|channel|group|backup))?[\s:\-\|•·–—→»\W_]*)?$",
+    re.IGNORECASE,
+)
+
+
+def _apply_text_edits(text, entities, edits):
+    """Apply non-overlapping (start, end, replacement) edits right-to-left, keeping UTF-16 entity offsets exact."""
+    if not edits:
+        return text, entities
+    for start, end, rep in sorted(edits, key=lambda x: x[0], reverse=True):
+        if start >= end:
+            continue
+        span_u16_start = _utf16_len(text[:start])
+        span_u16_end = _utf16_len(text[:end])
+        rep_u16 = _utf16_len(rep)
+        delta = rep_u16 - (span_u16_end - span_u16_start)
+        text = text[:start] + rep + text[end:]
+        updated = []
+        for e in entities:
+            e_start = e.offset
+            e_end = e.offset + e.length
+            if e.type in (
+                enums.MessageEntityType.URL,
+                enums.MessageEntityType.MENTION,
+            ) and e_start < span_u16_end and e_end > span_u16_start:
+                continue
+            if rep == "" and e_start >= span_u16_start and e_end <= span_u16_end:
+                continue
+            if e_start >= span_u16_end:
+                e.offset += delta
+            elif e_end > span_u16_start:
+                if e_start < span_u16_start:
+                    new_end = (
+                        e_end + delta
+                        if e_end > span_u16_end
+                        else span_u16_start + rep_u16
+                    )
+                    e.length = max(0, new_end - e_start)
+                else:
+                    new_start = span_u16_start + rep_u16
+                    e.offset = new_start
+                    e.length = max(0, (e_end + delta) - new_start)
+            if e.length > 0:
+                updated.append(e)
+        entities = updated
+    return text, entities
+
+
 def replace_links_in_buttons(message, link):
-    """Copy inline URL buttons, replacing bot ?start= URLs with link. Returns (markup_or_None, replaced)."""
+    """Keep only bot ?start= inline buttons with URL replaced by link; drop channel/promo buttons."""
     markup = getattr(message, "reply_markup", None)
     if not isinstance(markup, types.InlineKeyboardMarkup):
         return None, False
@@ -228,12 +278,9 @@ def replace_links_in_buttons(message, link):
         out_row = []
         for b in row:
             url = (b.url or "").strip() if getattr(b, "url", None) else ""
-            if url and url.startswith(("https://", "http://")):
-                if _is_bot_start_url(url):
-                    out_row.append(types.InlineKeyboardButton(b.text, url=link))
-                    replaced = True
-                else:
-                    out_row.append(types.InlineKeyboardButton(b.text, url=url))
+            if url and url.startswith(("https://", "http://")) and _is_bot_start_url(url):
+                out_row.append(types.InlineKeyboardButton(b.text, url=link))
+                replaced = True
         if out_row:
             rows.append(out_row)
     if not rows:
@@ -264,7 +311,7 @@ def text_post_fingerprint(message, chat):
 def replace_links_in_caption(
     messages, link, position="after", *, max_len=4096, append_if_missing=True
 ):
-    """Return (text, entities) with old bot ?start= links (or all URLs if none) replaced by link."""
+    """Return (text, entities) with old bot ?start= links replaced by link and channel/promo links removed."""
     index = next(
         (
             i
@@ -291,60 +338,109 @@ def replace_links_in_caption(
         _is_bot_start_url(text[m.start() : _trim_url_end(text, m.start(), m.end())])
         for m in URL_PATTERN.finditer(text)
     )
+    # When bot ?start= link lives in text or in an inline button, strip all non-?start= links/mentions.
+    strip_promo = has_bot_start or not append_if_missing
 
-    # 1. Update clickable TEXT_LINK entities in place without touching their label text.
+    # 1. Keep & update bot ?start= TEXT_LINKs; schedule non-?start= promo TEXT_LINKs for removal.
+    raw_edits = []
+    kept_entities = []
     for e in entities:
         if e.type == enums.MessageEntityType.TEXT_LINK and e.url:
-            if not has_bot_start or _is_bot_start_url(e.url):
+            if _is_bot_start_url(e.url) or (not strip_promo):
                 e.url = link
                 replaced = True
+                kept_entities.append(e)
+            else:
+                start = _utf16_to_py_index(text, e.offset)
+                end = _utf16_to_py_index(text, e.offset + e.length)
+                if 0 <= start < end <= len(text):
+                    raw_edits.append((start, end, ""))
+        else:
+            kept_entities.append(e)
+    entities = kept_entities
 
-    # 2. Collect raw URL spans (from regex + Telegram URL entities) and replace right-to-left.
-    spans = []
+    # 2. Collect raw URL spans (regex + URL entities) and @mention spans.
     for match in URL_PATTERN.finditer(text):
         end = _trim_url_end(text, match.start(), match.end())
         if end > match.start():
             candidate = text[match.start() : end]
-            if not has_bot_start or _is_bot_start_url(candidate):
-                spans.append((match.start(), end))
+            if not strip_promo or (has_bot_start and _is_bot_start_url(candidate)):
+                raw_edits.append((match.start(), end, link))
+            else:
+                raw_edits.append((match.start(), end, ""))
     for e in entities:
         if e.type == enums.MessageEntityType.URL:
             start = _utf16_to_py_index(text, e.offset)
             end = _utf16_to_py_index(text, e.offset + e.length)
             if 0 <= start < end <= len(text):
                 candidate = text[start:end]
-                if not has_bot_start or _is_bot_start_url(candidate):
-                    spans.append((start, end))
+                if not strip_promo or (has_bot_start and _is_bot_start_url(candidate)):
+                    raw_edits.append((start, end, link))
+                else:
+                    raw_edits.append((start, end, ""))
+        elif e.type == enums.MessageEntityType.MENTION:
+            start = _utf16_to_py_index(text, e.offset)
+            end = _utf16_to_py_index(text, e.offset + e.length)
+            if 0 <= start < end <= len(text):
+                raw_edits.append((start, end, ""))
+    for match in _MENTION_PATTERN.finditer(text):
+        raw_edits.append((match.start(), match.end(), ""))
 
-    # Merge overlapping spans so each old URL is replaced exactly once.
+    # Merge overlapping edits (prefer replacing with link over removing if both hit same span).
     merged = []
-    for start, end in sorted(set(spans)):
-        if merged and start <= merged[-1][1]:
-            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+    for start, end, rep in sorted(set(raw_edits), key=lambda x: (x[0], -x[1], x[2] == "")):
+        if merged and start < merged[-1][1]:
+            p_start, p_end, p_rep = merged[-1]
+            merged[-1] = (p_start, max(p_end, end), p_rep or rep)
         else:
-            merged.append((start, end))
+            merged.append((start, end, rep))
 
-    if merged:
-        new_link_u16 = _utf16_len(link)
-        for start, end in reversed(merged):
-            span_u16_start = _utf16_len(text[:start])
-            span_u16_end = _utf16_len(text[:end])
-            delta = new_link_u16 - (span_u16_end - span_u16_start)
-            text = text[:start] + link + text[end:]
-            updated = []
-            for e in entities:
-                e_start = e.offset
-                e_end = e.offset + e.length
-                if e.type == enums.MessageEntityType.URL and e_start < span_u16_end and e_end > span_u16_start:
-                    continue
-                if e_start >= span_u16_end:
-                    e.offset += delta
-                elif e_end > span_u16_start:
-                    e.length = max(0, e.length + delta)
-                if e.length > 0:
-                    updated.append(e)
-            entities = updated
+    # Track line indices that had promo text stripped so we can delete leftover "Join:" lines.
+    stripped_line_idxs = set()
+    if any(rep == "" for _, _, rep in merged):
+        line_starts = [0]
+        for idx, ch in enumerate(text):
+            if ch == "\n":
+                line_starts.append(idx + 1)
+        for start, _, rep in merged:
+            if rep == "":
+                # Find the original line index for `start`.
+                line_idx = 0
+                for i, ls in enumerate(line_starts):
+                    if ls <= start:
+                        line_idx = i
+                    else:
+                        break
+                stripped_line_idxs.add(line_idx)
+
+    if any(rep == link for _, _, rep in merged):
         replaced = True
+
+    text, entities = _apply_text_edits(text, entities, merged)
+
+    # Remove lines that only held a stripped promo link/mention or a dangling label like "Join: ".
+    if stripped_line_idxs:
+        lines = text.splitlines(keepends=True)
+        line_edits = []
+        pos = 0
+        for idx, chunk in enumerate(lines):
+            content = chunk.rstrip("\r\n")
+            if idx in stripped_line_idxs and _PROMO_LEFTOVER_RE.match(content):
+                line_edits.append((pos, pos + len(chunk), ""))
+            pos += len(chunk)
+        text, entities = _apply_text_edits(text, entities, line_edits)
+
+    # Trim leading/trailing whitespace and collapse 3+ consecutive newlines cleanly.
+    trim_edits = []
+    leading = len(text) - len(text.lstrip(" \t\r\n"))
+    if leading:
+        trim_edits.append((0, leading, ""))
+    trailing = len(text) - len(text.rstrip(" \t\r\n"))
+    if trailing and trailing < len(text):
+        trim_edits.append((len(text) - trailing, len(text), ""))
+    text, entities = _apply_text_edits(text, entities, trim_edits)
+    collapse_edits = [(m.start() + 2, m.end(), "") for m in re.finditer(r"\n{3,}", text)]
+    text, entities = _apply_text_edits(text, entities, collapse_edits)
 
     if not replaced and append_if_missing:
         if not text:
