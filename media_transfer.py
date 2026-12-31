@@ -238,7 +238,7 @@ async def verify_hashes(
                 src_msg = source_messages[index]
                 src_kind, src_item = media(src_msg, allow_protected=True)
                 require(
-                    src_kind == kind,
+                    src_kind == kind or {src_kind, kind} == {"video", "animation"},
                     f"Uploaded media differs from source ({kind} vs {src_kind}); link blocked",
                 )
                 # Telegram always re-compresses photos on upload; verify visually with dHash + aspect ratio.

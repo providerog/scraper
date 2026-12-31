@@ -477,18 +477,22 @@ class Worker:
                 self.store.save(j, "Processing", "upload rejected")
                 raise
             uploaded_identity = identity(sent, j["db"])
+            expected_kinds = [
+                item[0]
+                for item in identity(
+                    items,
+                    j["src"] if media_chat is None else media_chat,
+                    allow_protected=True,
+                )
+            ]
+            actual_kinds = [item[0] for item in uploaded_identity]
+            types_ok = len(actual_kinds) == len(expected_kinds) and all(
+                a == b or {a, b} == {"video", "animation"}
+                for a, b in zip(actual_kinds, expected_kinds)
+            )
             require(
-                len(uploaded_identity) == len(items)
-                and [item[0] for item in uploaded_identity]
-                == [
-                    item[0]
-                    for item in identity(
-                        items,
-                        j["src"] if media_chat is None else media_chat,
-                        allow_protected=True,
-                    )
-                ],
-                "uploaded media type mismatch",
+                types_ok,
+                f"uploaded media type mismatch (expected {expected_kinds}, got {actual_kinds})",
             )
             ids = [message.id for message in sent]
             require(ids == sorted(set(ids)) and min(ids) > 0, "invalid uploaded IDs")
@@ -648,7 +652,14 @@ class Worker:
             items, media_chat, allow_protected=self.source_client() is not self.tg
         )
         if j.get("transfer_hashes") is not None:
-            require([x[0] for x in actual] == [x[0] for x in expected], "DB media type mismatch")
+            types_ok = len(actual) == len(expected) and all(
+                a[0] == b[0] or {a[0], b[0]} == {"video", "animation"}
+                for a, b in zip(actual, expected)
+            )
+            require(
+                types_ok,
+                f"DB media type mismatch (expected {[x[0] for x in expected]}, got {[x[0] for x in actual]})",
+            )
             await verify_hashes(
                 self.tg,
                 stored,
