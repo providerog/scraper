@@ -458,8 +458,10 @@ def replace_links_in_caption(
     return text, entities
 
 
-def ready_post_parts(messages, link, position="after", *, max_len=2048):
-    """Prepare (index, text, entities, markup) for a ready-made post with ?start= links replaced."""
+def ready_post_parts(
+    messages, link, position="after", *, max_len=2048, link_only=False
+):
+    """Prepare (index, text, entities, markup) for a ready-made post with ?start= links replaced or link-only."""
     index = next(
         (
             i
@@ -468,6 +470,8 @@ def ready_post_parts(messages, link, position="after", *, max_len=2048):
         ),
         0,
     )
+    if link_only:
+        return index, link, [], None
     markup, btn_replaced = replace_links_in_buttons(messages[index], link)
     if not btn_replaced and len(messages) == 1:
         markup, btn_replaced = replace_links_in_buttons(messages[0], link)
@@ -481,10 +485,12 @@ def ready_post_parts(messages, link, position="after", *, max_len=2048):
     return index, text, entities, markup
 
 
-async def send_text_post(client, chat, messages, link, position="after"):
-    """Send a text-only post to destination with old caption/button links replaced by link."""
+async def send_text_post(
+    client, chat, messages, link, position="after", *, link_only=False
+):
+    """Send a text-only post to destination with old caption/button links replaced or strictly link-only."""
     _, text, entities, markup = ready_post_parts(
-        messages, link, position, max_len=4096
+        messages, link, position, max_len=4096, link_only=link_only
     )
     kwargs = {
         "parse_mode": enums.ParseMode.DISABLED,
@@ -498,11 +504,18 @@ async def send_text_post(client, chat, messages, link, position="after"):
 
 
 async def send_ready_post(
-    client, chat, messages, link, position="after", *, allow_source_protected=False
+    client,
+    chat,
+    messages,
+    link,
+    position="after",
+    *,
+    allow_source_protected=False,
+    link_only=False,
 ):
-    """Send the source post's preview media with old ?start= links replaced by link."""
+    """Send the source post's preview media with only the new Corning link (or replaced ?start= links)."""
     index, text, entities, markup = ready_post_parts(
-        messages, link, position, max_len=2048
+        messages, link, position, max_len=2048, link_only=link_only
     )
     parts = []
     for i, m in enumerate(messages):

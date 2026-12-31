@@ -186,7 +186,7 @@ class Worker:
         }
         return media_items, media_chat
 
-    async def _publish_ready_post(self, j, chat, caption_items):
+    async def _publish_ready_post(self, j, chat, caption_items, *, link_only=True):
         allow_protected = self.source_client() is not self.tg
         try:
             return await send_ready_post(
@@ -196,6 +196,7 @@ class Worker:
                 j["link"],
                 j["position"],
                 allow_source_protected=allow_protected,
+                link_only=link_only,
             )
         except errors.BadRequest:
             if not allow_protected:
@@ -210,7 +211,11 @@ class Worker:
                     allow_protected=True,
                 )
                 index, text, entities, markup = ready_post_parts(
-                    caption_items, j["link"], j["position"], max_len=2048
+                    caption_items,
+                    j["link"],
+                    j["position"],
+                    max_len=2048,
+                    link_only=link_only,
                 )
                 fields_override = [
                     {
@@ -320,11 +325,16 @@ class Worker:
         try:
             if publish and ready_post:
                 sent = await self._publish_ready_post(
-                    j, chat, caption_items or items
+                    j, chat, caption_items or items, link_only=link_only
                 )
             elif publish and text_only:
                 sent = await send_text_post(
-                    self.tg, chat, caption_items or items, j["link"], j["position"]
+                    self.tg,
+                    chat,
+                    caption_items or items,
+                    j["link"],
+                    j["position"],
+                    link_only=link_only,
                 )
             else:
                 sent = await send(
@@ -439,6 +449,7 @@ class Worker:
         publish_text_only = (is_bot_conversion and not has_preview) or (
             not is_bot_conversion and is_replace
         )
+        dest_link_only = is_replace or link_only or is_bot_conversion
         if not j["uploads"]:
             require(not j["link"] and not j.get("approved"))
             j.pop("transfer_hashes", None)
@@ -487,7 +498,7 @@ class Worker:
                 items,
                 True,
                 media_messages=stored,
-                link_only=link_only,
+                link_only=dest_link_only,
                 text_only=publish_text_only,
                 ready_post=publish_ready_post,
                 caption_items=caption_items,
@@ -496,10 +507,17 @@ class Worker:
             return
         self.store.save(j, "Processing")
         if publish_ready_post:
-            await self._publish_ready_post(j, self.cfg.owner, caption_items)
+            await self._publish_ready_post(
+                j, self.cfg.owner, caption_items, link_only=dest_link_only
+            )
         elif publish_text_only:
             await send_text_post(
-                self.tg, self.cfg.owner, caption_items, url, j["position"]
+                self.tg,
+                self.cfg.owner,
+                caption_items,
+                url,
+                j["position"],
+                link_only=dest_link_only,
             )
         else:
             await send(

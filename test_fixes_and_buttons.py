@@ -570,10 +570,11 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(tg.text_posts), 1)
                 self.assertEqual(tg.text_posts[0][0], dest)
                 self.assertNotIn("oldchannel", tg.text_posts[0][1])
-                self.assertIn("https://t.me/examplebot?start=", tg.text_posts[0][1])
                 self.assertTrue(
-                    tg.text_posts[0][1].startswith("Album: " if is_album else "Movie Link: ")
+                    tg.text_posts[0][1].startswith("https://t.me/examplebot?start=")
                 )
+                self.assertNotIn("Album:", tg.text_posts[0][1])
+                self.assertNotIn("Movie Link:", tg.text_posts[0][1])
 
         # Optional caption_mode=link still publishes exact media + link-only caption.
         with tempfile.TemporaryDirectory() as tmp:
@@ -743,9 +744,13 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(bot.dest_posts), 1)
             self.assertEqual(bot.dest_posts[0][0], dest)
             self.assertNotIn("HIPHUB_FAMP_BOT", bot.dest_posts[0][1])
-            self.assertIn("https://t.me/examplebot?start=", bot.dest_posts[0][1])
+            self.assertTrue(
+                bot.dest_posts[0][1].startswith("https://t.me/examplebot?start=")
+            )
+            self.assertNotIn("Watch now", bot.dest_posts[0][1])
             self.assertNotIn("mychannel", bot.dest_posts[0][1])
             self.assertNotIn("Join:", bot.dest_posts[0][1])
+            self.assertNotIn("reply_markup", bot.dest_posts[0][2])
 
         # Gate case: old bot refuses / asks to join channel -> fails cleanly without uploading.
         with tempfile.TemporaryDirectory() as tmp:
@@ -988,15 +993,16 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(bot.dest_cached), 1)
             dest_file_id, dest_kwargs = bot.dest_cached[0][1], bot.dest_cached[0][2]
             self.assertEqual(dest_file_id, "preview-photo")
+            self.assertTrue(
+                dest_kwargs["caption"].startswith("https://t.me/examplebot?start=")
+            )
             self.assertNotIn("HIPHUB_FAMP_BOT", dest_kwargs["caption"])
-            self.assertIn("https://t.me/examplebot?start=", dest_kwargs["caption"])
+            self.assertNotIn("Movie Title", dest_kwargs["caption"])
             self.assertNotIn("mychannel", dest_kwargs["caption"])
             self.assertNotIn("Join:", dest_kwargs["caption"])
-            btns = dest_kwargs["reply_markup"].inline_keyboard
-            self.assertEqual(len(btns), 1)
-            self.assertTrue(btns[0][0].url.startswith("https://t.me/examplebot?start="))
+            self.assertIsNone(dest_kwargs["reply_markup"])
 
-        # 2. Protected/uncached preview photo fallback + button-only ?start= link (caption stays clean, promo button dropped).
+        # 2. Protected/uncached preview photo fallback + button-only ?start= link (caption is strictly the new link, no buttons).
         with tempfile.TemporaryDirectory() as tmp:
             store = Store(str(Path(tmp) / "queue.sqlite"))
             self.addCleanup(store.sql.close)
@@ -1015,10 +1021,11 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(bot.db_uploads[0][1], "real-bot-vid")
             self.assertEqual(len(bot.dest_uploaded), 1)
             up_kwargs = bot.dest_uploaded[0][2]
-            self.assertEqual(up_kwargs["caption"], "🔥 Full video inside!")
-            btns = up_kwargs["reply_markup"].inline_keyboard
-            self.assertEqual(len(btns), 1)
-            self.assertTrue(btns[0][0].url.startswith("https://t.me/examplebot?start="))
+            self.assertTrue(
+                up_kwargs["caption"].startswith("https://t.me/examplebot?start=")
+            )
+            self.assertNotIn("Full video inside", up_kwargs["caption"])
+            self.assertIsNone(up_kwargs["reply_markup"])
 
         # 3. Multiple distinct old bot ?start= links fail closed cleanly.
         multi_post = make_src_msg(f"{old_link}\n{other_link}")
