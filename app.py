@@ -2,6 +2,7 @@ import asyncio
 import base64
 import fcntl
 import hashlib
+import html
 import io
 import logging
 import os
@@ -22,8 +23,67 @@ from user_session import UserSession
 from worker import Worker, summary
 
 IST = timezone(timedelta(hours=5, minutes=30))
-BUILD_VERSION = "v2.4"
+BUILD_VERSION = "v2.5"
 OWNER_ONLY_COMMANDS = {"/login", "/logout", "/admin", "/update"}
+ASSETS_DIR = Path(__file__).resolve().parent / "assets"
+BANNER_TITLES = {
+    "home": "✦ ᴄᴏʀɴɪɴɢ ᴄᴏɴᴛʀᴏʟ ʜᴜʙ",
+    "settings": "◈ sᴇᴛᴛɪɴɢs & ʀᴏᴜᴛᴇs",
+    "queue": "▸ ǫᴜᴇᴜᴇ & ᴘɪᴘᴇʟɪɴᴇ",
+    "admin": "◈ ᴀᴄᴄᴇss & sʏsᴛᴇᴍ",
+    "login": "◈ ᴄʜᴏᴏsᴇ ʏᴏᴜʀ ᴀᴄᴄᴇss",
+}
+_UI_DIVIDER = "<code>━━━━━━━━━━━━━━━━━━━━</code>"
+_UI_CMD_RE = re.compile(r"(?<![\w/])(/[a-z]{2,15})\b")
+_UI_LABEL_RE = re.compile(
+    r"^(Build|Time|User session|Mode|Caption|Position|Queue|Sources|Destination|Filebot|Filebots|Admins|Status|Selected|Running|Paused|Bot restarted and is now online|Auto-added source\(s\))(?=:|\s|\(|$)",
+)
+
+
+def banner_for_command(text):
+    """Pick a themed anime coder wallpaper key for a controller command (None for direct post links)."""
+    parts = (text or "").strip().split()
+    if not parts:
+        return None
+    cmd = parts[0].lower().split("@", 1)[0]
+    if cmd == "/start":
+        return "home"
+    if cmd in ("/settings", "/source", "/destination", "/position", "/mode", "/caption"):
+        return "settings"
+    if cmd in ("/queue", "/batch"):
+        return "queue"
+    if cmd in ("/login", "/logout"):
+        return "login"
+    if cmd in ("/admin", "/filebot", "/update"):
+        return "admin"
+    return None
+
+
+def _style_ui_line(line):
+    escaped = html.escape(line, quote=False)
+    # Bold key status labels at the start of a line.
+    match = _UI_LABEL_RE.match(escaped)
+    if match:
+        escaped = f"<b>{match.group(1)}</b>" + escaped[match.end() :]
+    # Render slash commands inside crisp monospace code pills.
+    return _UI_CMD_RE.sub(r"<code>\1</code>", escaped)
+
+
+_UI_CREDIT = "<i>ᴄʀᴇᴅɪᴛs:</i> <b>@bob_legendd</b> <i>(ᴀᴋᴀ ᴘʀᴏᴠɪᴅᴇʀ)</i>"
+
+
+def format_ui_html(text, banner_key=None):
+    """Format controller UI text into aesthetic Telegram HTML (bold labels, small-caps header, code commands)."""
+    body = "\n".join(_style_ui_line(line) for line in (text or "(empty)").splitlines())
+    title = BANNER_TITLES.get(banner_key)
+    if title:
+        return (
+            f"<b>{html.escape(title, quote=False)}</b>\n"
+            f"{_UI_DIVIDER}\n"
+            f"<blockquote>{body}</blockquote>\n"
+            f"{_UI_CREDIT}"
+        )
+    return body
 
 
 def login_qr_image(token):
@@ -675,43 +735,149 @@ async def main():
     operation_lock = asyncio.Lock()
     qr_task = None
 
-    async def notify(text, reply_markup=None, chat_id=None):
+    banner_file_ids = {}
+
+    async def _send_html_text(target, chunk, reply_markup, parse_mode):
+        kwargs = {"disable_web_page_preview": True, "reply_markup": reply_markup}
+        if parse_mode is not None:
+            kwargs["parse_mode"] = parse_mode
+        try:
+            return await client.send_message(target, chunk, **kwargs)
+        except errors.FloodWait as e:
+            await asyncio.sleep(e.value)
+            return await client.send_message(target, chunk, **kwargs)
+
+    async def notify(text, reply_markup=None, chat_id=None, banner=None):
         text = text or "(empty)"
         target = cfg.owner if chat_id is None else chat_id
         markup = reply_markup
+        banner_path = ASSETS_DIR / f"{banner}.jpg" if banner in BANNER_TITLES else None
+        if (
+            banner_path
+            and banner_path.is_file()
+            and len(text) <= 850
+            and hasattr(client, "send_photo")
+        ):
+            caption_html = format_ui_html(text, banner)
+            if len(caption_html) <= 1020:
+                media = banner_file_ids.get(banner) or str(banner_path)
+                try:
+                    sent = await client.send_photo(
+                        target,
+                        media,
+                        caption=caption_html,
+                        parse_mode=enums.ParseMode.HTML,
+                        reply_markup=markup,
+                    )
+                except errors.FloodWait as e:
+                    await asyncio.sleep(e.value)
+                    sent = await client.send_photo(
+                        target,
+                        media,
+                        caption=caption_html,
+                        parse_mode=enums.ParseMode.HTML,
+                        reply_markup=markup,
+                    )
+                except Exception:  # noqa: BLE001 - fall back to text if photo fails
+                    sent = None
+                if sent is not None:
+                    if getattr(sent, "photo", None) and getattr(sent.photo, "file_id", None):
+                        banner_file_ids[banner] = sent.photo.file_id
+                    return
+
         chunks = [text[offset : offset + 3500] for offset in range(0, len(text), 3500)]
         for index, chunk in enumerate(chunks):
             chunk_markup = markup if index == len(chunks) - 1 else None
+            styled = format_ui_html(chunk, banner if index == 0 else None)
             try:
-                await client.send_message(
-                    target,
-                    chunk,
-                    disable_web_page_preview=True,
-                    reply_markup=chunk_markup,
+                await _send_html_text(
+                    target, styled, chunk_markup, enums.ParseMode.HTML
                 )
-            except errors.FloodWait as e:
-                await asyncio.sleep(e.value)
-                await client.send_message(
-                    target,
-                    chunk,
-                    disable_web_page_preview=True,
-                    reply_markup=chunk_markup,
-                )
+            except TypeError:
+                await _send_html_text(target, chunk, chunk_markup, None)
+            except errors.BadRequest:
+                await _send_html_text(target, chunk, chunk_markup, None)
 
-    async def edit_panel(query, text, reply_markup=None):
+    async def edit_panel(query, text, reply_markup=None, banner=None):
         text = (text or "(empty)")[:4000]
+        styled = format_ui_html(text, banner)
+        is_photo = bool(getattr(query.message, "photo", None))
+        banner_path = ASSETS_DIR / f"{banner}.jpg" if banner in BANNER_TITLES else None
+        if is_photo and len(styled) <= 1020:
+            if banner_path and banner_path.is_file() and hasattr(query.message, "edit_media"):
+                media = banner_file_ids.get(banner) or str(banner_path)
+                try:
+                    updated = await query.message.edit_media(
+                        types.InputMediaPhoto(
+                            media=media,
+                            caption=styled,
+                            parse_mode=enums.ParseMode.HTML,
+                        ),
+                        reply_markup=reply_markup,
+                    )
+                    if (
+                        updated
+                        and getattr(updated, "photo", None)
+                        and getattr(updated.photo, "file_id", None)
+                    ):
+                        banner_file_ids[banner] = updated.photo.file_id
+                    return
+                except errors.MessageNotModified:
+                    return
+                except errors.FloodWait as e:
+                    await asyncio.sleep(e.value)
+                    return
+                except Exception:  # noqa: BLE001 - fall back to edit_caption
+                    pass
+            if hasattr(query.message, "edit_caption"):
+                try:
+                    await query.message.edit_caption(
+                        styled,
+                        parse_mode=enums.ParseMode.HTML,
+                        reply_markup=reply_markup,
+                    )
+                    return
+                except errors.MessageNotModified:
+                    return
+                except errors.FloodWait as e:
+                    await asyncio.sleep(e.value)
+                    await query.message.edit_caption(
+                        styled,
+                        parse_mode=enums.ParseMode.HTML,
+                        reply_markup=reply_markup,
+                    )
+                    return
+                except Exception:  # noqa: BLE001 - fall back to edit_text
+                    pass
         try:
             await query.message.edit_text(
-                text,
+                styled,
+                parse_mode=enums.ParseMode.HTML,
                 disable_web_page_preview=True,
                 reply_markup=reply_markup,
             )
         except errors.MessageNotModified:
             pass
+        except TypeError:
+            await query.message.edit_text(
+                text,
+                disable_web_page_preview=True,
+                reply_markup=reply_markup,
+            )
+        except errors.BadRequest:
+            try:
+                await query.message.edit_text(
+                    text,
+                    disable_web_page_preview=True,
+                    reply_markup=reply_markup,
+                )
+            except errors.MessageNotModified:
+                pass
         except errors.FloodWait as e:
             await asyncio.sleep(e.value)
             await query.message.edit_text(
-                text,
+                styled,
+                parse_mode=enums.ParseMode.HTML,
                 disable_web_page_preview=True,
                 reply_markup=reply_markup,
             )
@@ -918,7 +1084,17 @@ async def main():
             response = type(e).__name__
             response_markup = None
         try:
-            await notify(response, reply_markup=response_markup, chat_id=actor)
+            reply_banner = (
+                banner_for_command(effective_text)
+                if response_markup is not None or (parts and parts[0].lower().split("@", 1)[0] in ("/start", "/settings", "/queue", "/batch", "/admin", "/login", "/logout", "/filebot", "/update"))
+                else None
+            )
+            await notify(
+                response,
+                reply_markup=response_markup,
+                chat_id=actor,
+                banner=reply_banner,
+            )
         except Exception as exc:  # noqa: BLE001 - avoid leaking exception details or tokens
             print("Reply failed:", type(exc).__name__, flush=True)
 
@@ -940,7 +1116,9 @@ async def main():
                 if data == "menu:home":
                     response = command(store, cfg, "/start", actor_id=actor)
                     await query.answer("Menu")
-                    await edit_panel(query, response, menu_keyboard(is_owner=is_owner))
+                    await edit_panel(
+                        query, response, menu_keyboard(is_owner=is_owner), banner="home"
+                    )
                 elif data == "batch:help":
                     await query.answer(
                         "Use /batch <first_link> <last_link> (max 500 posts)",
@@ -950,14 +1128,16 @@ async def main():
                     jobs = store.find(*ACTIVE)
                     if jobs and jobs[0]["status"] == "Link generated" and jobs[0].get("link"):
                         await query.answer("Preview")
-                        await edit_panel(query, summary(jobs[0]), preview_keyboard(jobs[0]))
+                        await edit_panel(
+                            query, summary(jobs[0]), preview_keyboard(jobs[0]), banner="queue"
+                        )
                     else:
                         await query.answer("No pending preview", show_alert=True)
                 elif data.startswith("confirm:") and data[8:].isdigit():
                     job_id = data[8:]
                     response = command(store, cfg, f"/confirm {job_id}", actor_id=actor)
                     await query.answer(f"Confirmed #{job_id}")
-                    await edit_panel(query, response)
+                    await edit_panel(query, response, banner="queue")
                 elif data.startswith("cancel:") and data[7:].isdigit():
                     j = store.job(int(data[7:]))
                     require(
@@ -966,51 +1146,69 @@ async def main():
                     )
                     store.save(j, "Cancelled", "cancelled via button")
                     await query.answer(f"Cancelled #{j['id']}")
-                    await edit_panel(query, summary(j))
+                    await edit_panel(query, summary(j), banner="queue")
                 elif data == "queue:refresh":
                     response = command(store, cfg, "/queue", actor_id=actor)
                     await query.answer("Refreshed")
-                    await edit_panel(query, response, queue_keyboard(bool(store.get("paused"))))
+                    await edit_panel(
+                        query, response, queue_keyboard(bool(store.get("paused"))), banner="queue"
+                    )
                 elif data == "queue:done":
                     response = command(store, cfg, "/queue done", actor_id=actor)
                     await query.answer("Completed jobs")
-                    await edit_panel(query, response, queue_keyboard(bool(store.get("paused"))))
+                    await edit_panel(
+                        query, response, queue_keyboard(bool(store.get("paused"))), banner="queue"
+                    )
                 elif data in ("queue:pause", "queue:resume"):
                     action = data.split(":", 1)[1]
                     command(store, cfg, f"/queue {action}", actor_id=actor)
                     response = command(store, cfg, "/queue", actor_id=actor)
                     await query.answer("Paused" if action == "pause" else "Running")
-                    await edit_panel(query, response, queue_keyboard(bool(store.get("paused"))))
+                    await edit_panel(
+                        query, response, queue_keyboard(bool(store.get("paused"))), banner="queue"
+                    )
                 elif data == "settings:refresh":
                     response = command(store, cfg, "/settings", actor_id=actor)
                     await query.answer("Refreshed")
-                    await edit_panel(query, response, settings_keyboard(is_owner=is_owner))
+                    await edit_panel(
+                        query, response, settings_keyboard(is_owner=is_owner), banner="settings"
+                    )
                 elif data == "filebot:list":
                     response = command(store, cfg, "/filebot list", actor_id=actor)
                     await query.answer("Filebots")
-                    await edit_panel(query, response, settings_keyboard(is_owner=is_owner))
+                    await edit_panel(
+                        query, response, settings_keyboard(is_owner=is_owner), banner="admin"
+                    )
                 elif data == "mode:toggle":
                     current = store.get("mode", getattr(cfg, "mode", "auto"))
                     next_mode = "preview" if current == "auto" else "auto"
                     response = command(store, cfg, f"/mode {next_mode}", actor_id=actor)
                     await query.answer(f"Mode: {next_mode}")
-                    await edit_panel(query, response, settings_keyboard(is_owner=is_owner))
+                    await edit_panel(
+                        query, response, settings_keyboard(is_owner=is_owner), banner="settings"
+                    )
                 elif data == "caption:toggle":
                     order = ("replace", "link", "keep")
                     current = store.get("caption_mode", getattr(cfg, "caption_mode", "replace"))
                     next_cap = order[(order.index(current) + 1) % len(order)] if current in order else "replace"
                     response = command(store, cfg, f"/caption {next_cap}", actor_id=actor)
                     await query.answer(f"Caption: {next_cap}")
-                    await edit_panel(query, response, settings_keyboard(is_owner=is_owner))
+                    await edit_panel(
+                        query, response, settings_keyboard(is_owner=is_owner), banner="settings"
+                    )
                 elif data == "position:toggle":
                     next_pos = "before" if cfg.position == "after" else "after"
                     response = command(store, cfg, f"/position {next_pos}", actor_id=actor)
                     await query.answer(f"Position: {next_pos}")
-                    await edit_panel(query, response, settings_keyboard(is_owner=is_owner))
+                    await edit_panel(
+                        query, response, settings_keyboard(is_owner=is_owner), banner="settings"
+                    )
                 elif data == "admin:list":
                     response = command(store, cfg, "/admin list", actor_id=actor)
                     await query.answer("Admins")
-                    await edit_panel(query, response, settings_keyboard(is_owner=is_owner))
+                    await edit_panel(
+                        query, response, settings_keyboard(is_owner=is_owner), banner="admin"
+                    )
                 elif data == "login:menu":
                     require(is_owner, "owner only")
                     active = bool(
@@ -1022,24 +1220,25 @@ async def main():
                         query,
                         f"User session: {status_text}\nChoose a login option or use /login, /login qr, /login cancel, /logout.",
                         login_keyboard(active),
+                        banner="login",
                     )
                 elif data == "login:phone":
                     require(is_owner, "owner only")
                     response = await user_session.begin()
                     await query.answer("Phone login")
-                    await notify(response, chat_id=actor)
+                    await notify(response, chat_id=actor, banner="login")
                 elif data == "login:qr":
                     require(is_owner, "owner only")
                     response = await user_session.begin_qr()
                     if user_session.stage == "qr":
                         qr_task = asyncio.create_task(qr_login())
                     await query.answer("QR login")
-                    await notify(response, chat_id=actor)
+                    await notify(response, chat_id=actor, banner="login")
                 elif data == "login:logout":
                     require(is_owner, "owner only")
                     response = await user_session.logout()
                     await query.answer("Logged out")
-                    await edit_panel(query, response, login_keyboard(False))
+                    await edit_panel(query, response, login_keyboard(False), banner="login")
                 elif data == "update:start":
                     response = command(store, cfg, "/update", actor_id=actor)
                     await query.answer("Update requested")
@@ -1047,6 +1246,7 @@ async def main():
                         query,
                         response,
                         update_keyboard(store.get("update", {}).get("state")),
+                        banner="admin",
                     )
                 elif data == "update:status":
                     response = command(store, cfg, "/update status", actor_id=actor)
@@ -1055,11 +1255,12 @@ async def main():
                         query,
                         response,
                         update_keyboard(store.get("update", {}).get("state")),
+                        banner="admin",
                     )
                 elif data == "update:cancel":
                     response = command(store, cfg, "/update cancel", actor_id=actor)
                     await query.answer("Cancelled")
-                    await edit_panel(query, response, update_keyboard())
+                    await edit_panel(query, response, update_keyboard(), banner="admin")
                 else:
                     await query.answer("Unknown action", show_alert=True)
         except Invalid as e:
@@ -1139,6 +1340,7 @@ async def main():
                         await notify(
                             startup_message(client, store, cfg, user_session),
                             reply_markup=types.ReplyKeyboardRemove(),
+                            banner="home",
                         )
                     except Exception as exc:  # noqa: BLE001 - never block startup on notification errors
                         print("Startup notify failed:", type(exc).__name__, flush=True)

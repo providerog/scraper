@@ -1074,6 +1074,25 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
         # /settings and startup include BUILD_VERSION.
         self.assertIn(app.BUILD_VERSION, app.command(self.store, self.cfg, "/settings"))
 
+    def test_banners_html_and_credits(self):
+        for key in ("home", "settings", "queue", "admin", "login"):
+            self.assertTrue((app.ASSETS_DIR / f"{key}.jpg").is_file(), f"missing {key}.jpg")
+        self.assertEqual(app.banner_for_command("/start"), "home")
+        self.assertEqual(app.banner_for_command("/settings"), "settings")
+        self.assertEqual(app.banner_for_command("/queue"), "queue")
+        self.assertEqual(app.banner_for_command("/batch"), "queue")
+        self.assertEqual(app.banner_for_command("/login"), "login")
+        self.assertEqual(app.banner_for_command("/admin"), "admin")
+        self.assertIsNone(app.banner_for_command("https://t.me/c/1234567890/1"))
+
+        styled = app.format_ui_html("Build: v2.5\nUse /start <ok> & enjoy", "home")
+        self.assertIn("<b>✦ ᴄᴏʀɴɪɴɢ ᴄᴏɴᴛʀᴏʟ ʜᴜʙ</b>", styled)
+        self.assertIn("<b>Build</b>: v2.5", styled)
+        self.assertIn("<code>/start</code>", styled)
+        self.assertIn("&lt;ok&gt; &amp; enjoy", styled)
+        self.assertIn("@bob_legendd", styled)
+        self.assertIn("ᴀᴋᴀ ᴘʀᴏᴠɪᴅᴇʀ", styled)
+
     def test_prepare_bot_session_persists_and_invalidates_on_token_change(self):
         with tempfile.TemporaryDirectory() as tmp:
             data_dir = Path(tmp)
@@ -1261,8 +1280,10 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
         startup = [m for m in sends if m[0] == 1 and "Bot restarted and is now online" in m[1]]
         replies = [m for m in sends if "Bot restarted and is now online" not in m[1]]
         self.assertEqual(len(startup), 1)
-        self.assertEqual(replies[0], (1, "Authorized admin added: 2"))
-        self.assertEqual(replies[1], (2, "owner only"))
+        self.assertEqual(replies[0][0], 1)
+        self.assertIn("Authorized admin added: 2", replies[0][1])
+        self.assertEqual(replies[1][0], 2)
+        self.assertIn("owner only", replies[1][1])
         self.assertEqual(replies[2][0], 2)
         self.assertIn("#1", replies[2][1])
-        self.assertIn("Auto-added source(s): -1003664590902", replies[2][1])
+        self.assertIn("Auto-added source(s)</b>: -1003664590902", replies[2][1])

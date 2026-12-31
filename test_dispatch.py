@@ -125,7 +125,8 @@ class DispatcherSmoke(unittest.IsolatedAsyncioTestCase):
             session.client.protected = protected
             replies, _ = await self.run_bot(source_session=session)
             self.assertEqual(len(replies), 2)
-            self.assertIn("Sources: -1003664590902", replies[1][1])
+            self.assertIn("Sources", replies[1][1])
+            self.assertIn("-1003664590902", replies[1][1])
 
     async def run_login_sequence(self, delete_ok=True):
         event = asyncio.Event()
@@ -189,7 +190,7 @@ class DispatcherSmoke(unittest.IsolatedAsyncioTestCase):
             await client.dispatcher.stop()
 
         async def send(client, chat_id, text, **kwargs):
-            if text.startswith("Bot restarted and is now online"):
+            if "Bot restarted and is now online" in text:
                 return
             replies.append((chat_id, text))
             if len(replies) == 2:

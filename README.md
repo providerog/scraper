@@ -70,3 +70,7 @@ Keep `.env` and `data/` out of Git.
 python -m pip install -r requirements.txt
 python -m unittest -v
 ```
+
+## Credits
+
+- Built for **@bob_legendd** (aka provider)
