@@ -23,7 +23,7 @@ from user_session import UserSession
 from worker import Worker, summary
 
 IST = timezone(timedelta(hours=5, minutes=30))
-BUILD_VERSION = "v2.5"
+BUILD_VERSION = "v2.6"
 OWNER_ONLY_COMMANDS = {"/login", "/logout", "/admin", "/update"}
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 BANNER_TITLES = {
@@ -591,7 +591,7 @@ def command(store, cfg, text, resolved_bot=None, actor_id=None):
                     raise Invalid("invalid channel ID")
                 require(
                     not binding or binding == proposed,
-                    "existing bot/database binding cannot be changed",
+                    f"existing bot/database binding cannot be changed — run /filebot remove @{name} first",
                 )
                 new_bindings = dict(cfg.bindings)
                 new_bindings[name] = proposed
@@ -604,11 +604,15 @@ def command(store, cfg, text, resolved_bot=None, actor_id=None):
             store.set("bots", bots)
         elif name in bots and args[0] == "use":
             store.set("selected", name)
-        elif name in bots and args[0] == "remove":
-            del bots[name]
+        elif args[0] == "remove" and (name in bots or name in cfg.bindings):
+            bots.pop(name, None)
             store.set("bots", bots)
             if name == selected:
                 store.set("selected", None)
+            if name in cfg.bindings:
+                new_bindings = dict(cfg.bindings)
+                del new_bindings[name]
+                set_routes(store, cfg, bindings=new_bindings)
         else:
             raise Invalid("unknown command or bot")
         return command(store, cfg, "/filebot list")

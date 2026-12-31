@@ -1093,6 +1093,29 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("@bob_legendd", styled)
         self.assertIn("ᴀᴋᴀ ᴘʀᴏᴠɪᴅᴇʀ", styled)
 
+    def test_filebot_remove_clears_binding_for_readd(self):
+        from mapping import Invalid
+
+        app.command(self.store, self.cfg, "/filebot add @Meloni_robot -1001111111111", 555)
+        app.command(self.store, self.cfg, "/filebot use @Meloni_robot")
+        with self.assertRaises(Invalid) as ctx:
+            app.command(self.store, self.cfg, "/filebot add @Meloni_robot -1003992019843", 555)
+        self.assertIn("run /filebot remove @meloni_robot first", str(ctx.exception))
+
+        # Remove clears both bots list and cfg.bindings, allowing re-add with a new DB channel.
+        app.command(self.store, self.cfg, "/filebot remove @Meloni_robot")
+        self.assertNotIn("meloni_robot", self.store.get("bots", {}))
+        self.assertNotIn("meloni_robot", self.cfg.bindings)
+        self.assertIsNone(self.store.get("selected"))
+
+        app.command(self.store, self.cfg, "/filebot add @Meloni_robot -1003992019843", 555)
+        self.assertEqual(self.cfg.bindings["meloni_robot"], [555, -1003992019843])
+
+        # Also recovers stale binding already removed from bots list (older version bug).
+        self.store.set("bots", {})
+        app.command(self.store, self.cfg, "/filebot remove @Meloni_robot")
+        self.assertNotIn("meloni_robot", self.cfg.bindings)
+
     def test_prepare_bot_session_persists_and_invalidates_on_token_change(self):
         with tempfile.TemporaryDirectory() as tmp:
             data_dir = Path(tmp)
