@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import fcntl
+import hashlib
 import io
 import logging
 import os
@@ -603,6 +604,30 @@ def command(store, cfg, text, resolved_bot=None, actor_id=None):
     raise Invalid("unknown queue command")
 
 
+def prepare_bot_session(data_dir, api_id, bot_token, session_name="automation"):
+    """Keep bot auth key on disk inside data_dir; clear stale session if API_ID or BOT_TOKEN changes."""
+    fp = hashlib.sha256(f"{api_id}:{bot_token}".encode()).hexdigest()
+    fp_path = data_dir / f"{session_name}.fingerprint"
+    old_fp = fp_path.read_text().strip() if fp_path.exists() else None
+    if old_fp and old_fp != fp:
+        for stale in data_dir.glob(f"{session_name}.session*"):
+            try:
+                stale.unlink()
+            except FileNotFoundError:
+                pass
+    fp_path.write_text(fp)
+    try:
+        fp_path.chmod(0o600)
+    except OSError:
+        pass
+    session_file = data_dir / f"{session_name}.session"
+    if session_file.exists():
+        try:
+            session_file.chmod(0o600)
+        except OSError:
+            pass
+
+
 async def main():
     cfg = settings()
     path = Path(os.getenv("DATA_DIR", "data"))
@@ -611,12 +636,16 @@ async def main():
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     store = Store(path / "queue.sqlite")
     load_routes(store, cfg)
+    api_id = int(os.environ["API_ID"])
+    bot_token = os.environ["BOT_TOKEN"]
+    prepare_bot_session(path, api_id, bot_token)
     client = Client(
         "automation",
-        api_id=int(os.environ["API_ID"]),
+        api_id=api_id,
         api_hash=os.environ["API_HASH"],
-        bot_token=os.environ["BOT_TOKEN"],
-        in_memory=True,
+        bot_token=bot_token,
+        workdir=str(path),
+        in_memory=False,
         workers=1,
         parse_mode=enums.ParseMode.DISABLED,
         sleep_threshold=0,
@@ -1056,38 +1085,59 @@ async def main():
 
     print("Connecting to Telegram...", flush=True)
     try:
-        async with client:
-            print(
-                "Telegram connected:",
-                f"@{client.me.username}" if client.me.username else "bot account",
-                flush=True,
-            )
-            async with operation_lock:
-                try:
-                    await asyncio.wait_for(user_session.restore(), timeout=15)
-                except (TimeoutError, asyncio.TimeoutError):
-                    await user_session.close()
-                    print("User session restore timed out; use /login", flush=True)
+        while True:
             try:
-                await client.set_bot_commands(bot_commands_menu())
-            except Exception:
-                pass
-            try:
-                await notify(
-                    startup_message(client, store, cfg, user_session),
-                    reply_markup=types.ReplyKeyboardRemove(),
+                async with client:
+                    session_file = path / "automation.session"
+                    if session_file.exists():
+                        try:
+                            session_file.chmod(0o600)
+                        except OSError:
+                            pass
+                    print(
+                        "Telegram connected:",
+                        f"@{client.me.username}" if client.me.username else "bot account",
+                        flush=True,
+                    )
+                    async with operation_lock:
+                        try:
+                            await asyncio.wait_for(user_session.restore(), timeout=15)
+                        except (TimeoutError, asyncio.TimeoutError):
+                            await user_session.close()
+                            print("User session restore timed out; use /login", flush=True)
+                    try:
+                        await client.set_bot_commands(bot_commands_menu())
+                    except Exception:
+                        pass
+                    try:
+                        await notify(
+                            startup_message(client, store, cfg, user_session),
+                            reply_markup=types.ReplyKeyboardRemove(),
+                        )
+                    except Exception as exc:  # noqa: BLE001 - never block startup on notification errors
+                        print("Startup notify failed:", type(exc).__name__, flush=True)
+                    tasks = [asyncio.create_task(fn()) for fn in (loop, health, idle)]
+                    done, pending = await asyncio.wait(
+                        tasks, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    for task in pending:
+                        task.cancel()
+                    await asyncio.gather(*pending, return_exceptions=True)
+                    for task in done:
+                        task.result()
+                break
+            except errors.FloodWait as exc:
+                if getattr(client, "is_connected", False):
+                    try:
+                        await client.disconnect()
+                    except Exception:
+                        pass
+                wait = max(1, int(getattr(exc, "value", 30)) + 5)
+                print(
+                    f"Telegram FloodWait ({wait}s) during startup; sleeping before retry...",
+                    flush=True,
                 )
-            except Exception as exc:  # noqa: BLE001 - never block startup on notification errors
-                print("Startup notify failed:", type(exc).__name__, flush=True)
-            tasks = [asyncio.create_task(fn()) for fn in (loop, health, idle)]
-            done, pending = await asyncio.wait(
-                tasks, return_when=asyncio.FIRST_COMPLETED
-            )
-            for task in pending:
-                task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
-            for task in done:
-                task.result()
+                await asyncio.sleep(wait)
     finally:
         try:
             if qr_task:
@@ -1104,8 +1154,12 @@ if __name__ == "__main__":
     try:
         asyncio.run(main())
     except Exception as e:  # noqa: BLE001 - avoid printing connection secrets
-        print(
-            "Startup/worker failed:",
-            str(e) if isinstance(e, Invalid) else type(e).__name__,
+        detail = (
+            str(e)
+            if isinstance(e, Invalid)
+            else f"FloodWait ({e.value}s)"
+            if isinstance(e, errors.FloodWait)
+            else type(e).__name__
         )
+        print("Startup/worker failed:", detail)
         raise SystemExit(1)

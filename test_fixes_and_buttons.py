@@ -1038,6 +1038,26 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(bot.db_uploads, [])
             self.assertEqual(bot.dest_cached, [])
 
+    def test_prepare_bot_session_persists_and_invalidates_on_token_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            session_file = data_dir / "automation.session"
+            journal_file = data_dir / "automation.session-journal"
+
+            app.prepare_bot_session(data_dir, 12345, "token-A")
+            session_file.write_bytes(b"session-a")
+            journal_file.write_bytes(b"journal-a")
+
+            # Same API_ID + BOT_TOKEN keeps existing session intact.
+            app.prepare_bot_session(data_dir, 12345, "token-A")
+            self.assertTrue(session_file.exists())
+            self.assertEqual(session_file.read_bytes(), b"session-a")
+
+            # Changing BOT_TOKEN removes stale session files.
+            app.prepare_bot_session(data_dir, 12345, "token-B")
+            self.assertFalse(session_file.exists())
+            self.assertFalse(journal_file.exists())
+
     def test_source_ids_from_links_and_startup_message(self):
         self.assertEqual(
             app.source_ids_from_links(
