@@ -146,6 +146,11 @@ class Store:
             )
             posts.append((src, mid))
         result = []
+        batch_id = None
+        if len(posts) > 1:
+            import uuid
+
+            batch_id = uuid.uuid4().hex
         for src, mid in posts:
             j = {
                 "src": src,
@@ -161,6 +166,8 @@ class Store:
                 "token": None,
                 "link": None,
             }
+            if batch_id:
+                j["batch_id"] = batch_id
             self.save(j, "Queued")
             result.append(f"#{j['id']}")
         if len(result) > 20:

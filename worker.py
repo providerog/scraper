@@ -36,6 +36,10 @@ def _has_supported_media(m):
     return bool(m and not m.empty and any(getattr(m, k, None) for k in (*ALBUM, "animation")))
 
 
+class _SkipAlbum(Exception):
+    pass
+
+
 class Worker:
     def __init__(self, client, store, config, user_session=None, *, check_cache_ttl=0):
         self.tg, self.store, self.cfg = client, store, config
@@ -337,6 +341,24 @@ class Worker:
         require(first.id in members and len(set(members)) == len(items))
         digest = fingerprint(items, j["src"], allow_protected=allow_protected)
         require(j.get("digest", digest) == digest, "source changed")
+        if j.get("batch_id") and len(items) > 1:
+            for other in self.store.find(
+                "Queued",
+                "Processing",
+                "Uploading",
+                "Publishing",
+                "Link generated",
+                "Published",
+                "Uncertain",
+            ):
+                if (
+                    other["id"] < j["id"]
+                    and other.get("batch_id") == j["batch_id"]
+                    and other["src"] == j["src"]
+                    and other["dest"] == j["dest"]
+                    and set(other.get("members", [])).intersection(members)
+                ):
+                    raise _SkipAlbum("skipped album item")
 
         # Media post carrying an old bot ?start= link: fetch real media from old bot, keep source as preview.
         bot_links = extract_bot_start_links(items, exclude_bot=j["bot"])
@@ -730,6 +752,9 @@ class Worker:
         for attempt in range(4):
             try:
                 await self.step(j)
+                break
+            except _SkipAlbum as exc:
+                self.store.save(j, "Cancelled", str(exc))
                 break
             except Exception as exc:  # noqa: BLE001 - keep queue alive and sanitize errors
                 if isinstance(exc, Invalid):

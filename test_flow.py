@@ -157,6 +157,9 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         res = await self.w.tick()
         self.assertNotIn("duplicate", res)
         self.assertIn("#2", res)
+        self.assertIn("Cancelled", res)
+        self.assertIn("skipped album item", res)
+        self.assertEqual(self.s.job(2)["published"], [])
         with self.assertRaises(Invalid):
             link_for("bot", A, [101, 103])
 
