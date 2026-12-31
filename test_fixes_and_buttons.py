@@ -782,7 +782,7 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_media_post_with_bot_start_link_conversion(self):
         from pyrogram import errors
-        from mapping import extract_bot_start_links
+        from mapping import Invalid, extract_bot_start_links
         from worker import Worker
 
         src, dest, db, old_bot_chat = -1001234567890, -1001234567891, -1001234567892, 999888
@@ -1027,8 +1027,8 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("Full video inside", up_kwargs["caption"])
             self.assertIsNone(up_kwargs["reply_markup"])
 
-        # 3. Multiple distinct old bot ?start= links fail closed cleanly.
-        multi_post = make_src_msg(f"{old_link}\n{other_link}")
+        # 3. Multiple distinct old bot ?start= links: tries next link automatically if first fails.
+        multi_post = make_src_msg(f"{other_link}\n{old_link}")
         with tempfile.TemporaryDirectory() as tmp:
             store = Store(str(Path(tmp) / "queue.sqlite"))
             self.addCleanup(store.sql.close)
@@ -1039,11 +1039,40 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
             user = FakeUser(multi_post)
             bot = FakeBot()
             worker = Worker(bot, store, cfg, Obj(client=user))
+
+            async def selective_fetch(bot_name, payload, **kwargs):
+                if bot_name == "other_file_bot":
+                    raise Invalid("@other_file_bot did not send media directly")
+                return [bot_fetched_media]
+
             store.enqueue(["https://t.me/c/1234567890/1"], cfg)
-            res = await worker.tick()
-            self.assertIn("multiple different bot links", res)
-            self.assertEqual(bot.db_uploads, [])
-            self.assertEqual(bot.dest_cached, [])
+            with patch.object(worker, "fetch_from_bot", side_effect=selective_fetch):
+                res = await worker.tick()
+            self.assertIn("Published", res)
+            self.assertEqual(len(bot.db_uploads), 1)
+            self.assertEqual(bot.db_uploads[0][1], "real-bot-vid")
+            self.assertTrue(
+                bot.dest_cached[0][2]["caption"].startswith("https://t.me/examplebot?start=")
+            )
+
+    def test_chunk_media_indices_and_large_link_for(self):
+        from mapping import chunk_media_indices, link_for
+
+        # 12 videos split cleanly into [0..9] and [10..11].
+        self.assertEqual(
+            chunk_media_indices(["video"] * 12),
+            [list(range(10)), [10, 11]],
+        )
+        # Mixed incompatible types split cleanly without losing order.
+        self.assertEqual(
+            chunk_media_indices(["photo", "video", "document", "document", "animation", "audio"]),
+            [[0, 1], [2, 3], [4], [5]],
+        )
+        # link_for accepts >10 (up to 100) contiguous DB messages.
+        token, url = link_for("corning1_bot", -1001234567892, list(range(101, 126)))
+        self.assertTrue(token and url.startswith("https://t.me/corning1_bot?start="))
+        # /settings and startup include BUILD_VERSION.
+        self.assertIn(app.BUILD_VERSION, app.command(self.store, self.cfg, "/settings"))
 
     def test_prepare_bot_session_persists_and_invalidates_on_token_change(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -47,7 +47,7 @@ def require(condition, reason="mapping mismatch"):
 
 
 def link_for(bot, db, ids):
-    require(ids and 0 < ids[0] and len(ids) <= 10)
+    require(ids and 0 < ids[0] and len(ids) <= 100)
     require(
         ids == list(range(ids[0], ids[0] + len(ids))), "non-contiguous database album"
     )
@@ -56,6 +56,37 @@ def link_for(bot, db, ids):
     token = base64.urlsafe_b64encode(raw.encode()).decode().rstrip("=")
     require(len(token) <= 64, "Corning range exceeds Telegram start limit")
     return token, f"https://t.me/{bot}?start={token}"
+
+
+def _album_group_key(kind):
+    if kind in ("photo", "video"):
+        return "visual"
+    if kind in ("document", "audio"):
+        return kind
+    return None
+
+
+def chunk_media_indices(kinds, max_chunk=10):
+    """Split media indices into Telegram-compatible send chunks (<=10, no incompatible mixing)."""
+    chunks = []
+    cur = []
+    cur_key = None
+    for idx, kind in enumerate(kinds):
+        key = _album_group_key(kind)
+        if key is None:
+            if cur:
+                chunks.append(cur)
+                cur, cur_key = [], None
+            chunks.append([idx])
+            continue
+        if cur and (key != cur_key or len(cur) >= max_chunk):
+            chunks.append(cur)
+            cur, cur_key = [], None
+        cur.append(idx)
+        cur_key = key
+    if cur:
+        chunks.append(cur)
+    return chunks
 
 
 ALBUM = {
@@ -558,7 +589,7 @@ async def send(
     media_messages = messages if media_messages is None else media_messages
     require(len(media_messages) == len(messages), "media count mismatch")
     index = next((i for i, m in enumerate(messages) if m.caption), 0)
-    parts = []
+    entries = []
     for i, m in enumerate(messages):
         kind, _ = media(m, allow_protected=allow_source_protected)
         stored_kind, item = media(
@@ -582,8 +613,13 @@ async def send(
         else:
             fields = caption(m, link if i == index else "", position)
             markup = buttons(m)
-        if len(messages) == 1:
-            return [
+        entries.append((m, kind, item, fields, markup))
+
+    out = []
+    for chunk in chunk_media_indices([e[1] for e in entries]):
+        if len(chunk) == 1:
+            m, kind, item, fields, markup = entries[chunk[0]]
+            out.append(
                 await client.send_cached_media(
                     chat,
                     item.file_id,
@@ -591,9 +627,15 @@ async def send(
                     has_spoiler=bool(m.has_media_spoiler),
                     **fields,
                 )
-            ]
-        require(kind in ALBUM, "unsupported album")
-        if kind in ("video", "photo"):
-            fields["has_spoiler"] = bool(m.has_media_spoiler)
-        parts.append(ALBUM[kind](item.file_id, **fields))
-    return await client.send_media_group(chat, parts)
+            )
+            continue
+        parts = []
+        for idx in chunk:
+            m, kind, item, fields, _ = entries[idx]
+            require(kind in ALBUM, "unsupported album")
+            part_fields = dict(fields)
+            if kind in ("video", "photo"):
+                part_fields["has_spoiler"] = bool(m.has_media_spoiler)
+            parts.append(ALBUM[kind](item.file_id, **part_fields))
+        out.extend(await client.send_media_group(chat, parts))
+    return out

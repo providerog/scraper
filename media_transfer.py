@@ -10,7 +10,7 @@ import stat
 import tempfile
 from pathlib import Path
 
-from mapping import ALBUM, buttons, caption, media, require
+from mapping import ALBUM, buttons, caption, chunk_media_indices, media, require
 
 
 def temp_prefix(session_directory):
@@ -103,37 +103,9 @@ async def upload(
     if fields_override is not None:
         require(len(fields_override) == len(messages), "caption count mismatch")
     blank = {"caption": "", "caption_entities": []}
-    if len(messages) == 1:
-        message = messages[0]
-        kind, item = media(message, allow_protected=allow_source_protected)
-        method = getattr(client, "send_" + kind)
-        if fields_override is not None:
-            fields = dict(fields_override[0])
-        elif media_only:
-            from pyrogram import enums
-
-            fields = {**blank, "parse_mode": enums.ParseMode.DISABLED}
-        else:
-            fields = caption(message, "", "after")
-        if kind == "document":
-            fields["force_document"] = True
-        if reply_markup_override is not _UNSET:
-            markup = reply_markup_override
-        else:
-            markup = None if media_only else buttons(message)
-        return [
-            await method(
-                chat,
-                paths[0],
-                reply_markup=markup,
-                **fields,
-                **media_options(kind, item, message),
-            )
-        ]
-    parts = []
+    entries = []
     for index, (message, path) in enumerate(zip(messages, paths, strict=True)):
         kind, item = media(message, allow_protected=allow_source_protected)
-        require(kind in ALBUM, "unsupported album")
         if fields_override is not None:
             fields = dict(fields_override[index])
         elif media_only:
@@ -142,14 +114,43 @@ async def upload(
             fields = {**blank, "parse_mode": enums.ParseMode.DISABLED}
         else:
             fields = caption(message, "", "after")
-        parts.append(
-            ALBUM[kind](
-                path,
-                **fields,
-                **media_options(kind, item, message),
+        if reply_markup_override is not _UNSET:
+            markup = reply_markup_override
+        else:
+            markup = None if media_only else buttons(message)
+        entries.append((message, path, kind, item, fields, markup))
+
+    out = []
+    for chunk in chunk_media_indices([e[2] for e in entries]):
+        if len(chunk) == 1:
+            message, path, kind, item, fields, markup = entries[chunk[0]]
+            method = getattr(client, "send_" + kind)
+            send_fields = dict(fields)
+            if kind == "document":
+                send_fields["force_document"] = True
+            out.append(
+                await method(
+                    chat,
+                    path,
+                    reply_markup=markup,
+                    **send_fields,
+                    **media_options(kind, item, message),
+                )
             )
-        )
-    return await client.send_media_group(chat, parts)
+            continue
+        parts = []
+        for idx in chunk:
+            message, path, kind, item, fields, _ = entries[idx]
+            require(kind in ALBUM, "unsupported album")
+            parts.append(
+                ALBUM[kind](
+                    path,
+                    **fields,
+                    **media_options(kind, item, message),
+                )
+            )
+        out.extend(await client.send_media_group(chat, parts))
+    return out
 
 
 def _dhash(path):
@@ -186,9 +187,11 @@ def _same_video_metadata(src_item, db_item):
     src_h = getattr(src_item, "height", 0) or 0
     db_w = getattr(db_item, "width", 0) or 0
     db_h = getattr(db_item, "height", 0) or 0
+    if not (db_dur or (db_w and db_h)):
+        return True
     if not (src_dur or (src_w and src_h)):
-        return False
-    if src_dur and abs(db_dur - src_dur) > 2:
+        return True
+    if src_dur and db_dur and abs(db_dur - src_dur) > 2:
         return False
     if src_w and src_h and db_w and db_h:
         return _same_aspect_ratio((src_w, src_h), (db_w, db_h))

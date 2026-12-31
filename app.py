@@ -22,6 +22,7 @@ from user_session import UserSession
 from worker import Worker, summary
 
 IST = timezone(timedelta(hours=5, minutes=30))
+BUILD_VERSION = "v2.4"
 OWNER_ONLY_COMMANDS = {"/login", "/logout", "/admin", "/update"}
 
 
@@ -136,11 +137,10 @@ def queue_keyboard(paused):
 def settings_keyboard(is_owner=True):
     rows = [
         [
-            types.InlineKeyboardButton("▸ ᴍᴏᴅᴇ", callback_data="mode:toggle"),
             types.InlineKeyboardButton("▸ ᴄᴀᴘᴛɪᴏɴ", callback_data="caption:toggle"),
+            types.InlineKeyboardButton("▸ ғɪʟᴇʙᴏᴛs", callback_data="filebot:list"),
         ],
         [
-            types.InlineKeyboardButton("▸ ғɪʟᴇʙᴏᴛs", callback_data="filebot:list"),
             types.InlineKeyboardButton("▸ ᴘᴏsɪᴛɪᴏɴ", callback_data="position:toggle"),
         ],
     ]
@@ -270,6 +270,7 @@ def startup_message(client, store, cfg, user_session):
     caption_mode = store.get("caption_mode", getattr(cfg, "caption_mode", "replace"))
     lines = [
         f"Bot restarted and is now online ({bot_name}).",
+        f"Build: {BUILD_VERSION}",
         f"Time: {now}",
         f"User session: {session_state}",
         f"Mode: {mode} • Caption: {caption_mode}",
@@ -429,6 +430,7 @@ def command(store, cfg, text, resolved_bot=None, actor_id=None):
         mode = store.get("mode", getattr(cfg, "mode", "auto"))
         caption_mode = store.get("caption_mode", getattr(cfg, "caption_mode", "replace"))
         return (
+            f"Build: {BUILD_VERSION}\n"
             f"Sources: {', '.join(map(str, sorted(cfg.sources))) or 'not set'}\n"
             f"Destination: {cfg.dest or 'not set'}\n"
             f"Mode: {mode} • Caption: {caption_mode} • Position: {cfg.position}\n"
@@ -643,6 +645,8 @@ async def main():
     load_routes(store, cfg)
     store.set("mode", "auto")
     cfg.mode = "auto"
+    store.set("caption_mode", "replace")
+    cfg.caption_mode = "replace"
     for pending_job in store.find("Link generated"):
         pending_job["approved"] = True
         store.save(pending_job, "Queued")

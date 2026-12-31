@@ -103,7 +103,7 @@ class Worker:
             "Corning identity mismatch",
         )
 
-    async def fetch_from_bot(self, bot_username, payload, *, timeout=20, settle=1.2):
+    async def fetch_from_bot(self, bot_username, payload, *, timeout=35, settle=1.5):
         """Send /start <payload> to an old file-sharing bot via user session and collect returned media."""
         source = self.source_client()
         require(
@@ -134,7 +134,7 @@ class Worker:
         while loop.time() < deadline:
             await asyncio.sleep(0.5)
             new_this_poll = False
-            async for m in source.get_chat_history(bot_username, limit=30):
+            async for m in source.get_chat_history(bot_username, limit=100):
                 if m.id <= last_id:
                     break
                 if not m.outgoing and _has_supported_media(m) and m.id not in found:
@@ -151,8 +151,8 @@ class Worker:
         )
         media_items = [found[mid] for mid in sorted(found)]
         require(
-            len(media_items) <= 10,
-            f"@{bot_username} sent {len(media_items)} files; max 10 supported per link",
+            len(media_items) <= 100,
+            f"@{bot_username} sent {len(media_items)} files; max 100 supported per link",
         )
         return media_items
 
@@ -161,30 +161,35 @@ class Worker:
             self.source_client() is not self.tg,
             "Bot link conversion requires a connected user account; use /login",
         )
-        require(
-            len(bot_links) == 1,
-            "Post contains multiple different bot links; only 1 bot link per post is supported",
-        )
-        bot_name, payload = bot_links[0]
         source = self.source_client()
         saved = j.get("bot_source")
-        if saved and saved.get("bot") == bot_name and saved.get("payload") == payload:
+        if saved and any(
+            saved.get("bot") == b and saved.get("payload") == p for b, p in bot_links
+        ):
             raw_msgs = await source.get_messages(saved["chat"], saved["mids"], replies=0)
             media_items = raw_msgs if isinstance(raw_msgs, list) else [raw_msgs]
             media_chat = saved["chat"]
             identity(media_items, media_chat, allow_protected=True)
-        else:
-            media_items = await self.fetch_from_bot(bot_name, payload)
-            media_chat = media_items[0].chat.id
-            identity(media_items, media_chat, allow_protected=True)
-        j["bot_source"] = {
-            "bot": bot_name,
-            "payload": payload,
-            "chat": media_chat,
-            "mids": [m.id for m in media_items],
-            "has_preview": bool(has_preview),
-        }
-        return media_items, media_chat
+            j["bot_source"] = {**saved, "has_preview": bool(has_preview)}
+            return media_items, media_chat
+
+        last_err = None
+        for bot_name, payload in bot_links:
+            try:
+                media_items = await self.fetch_from_bot(bot_name, payload)
+                media_chat = media_items[0].chat.id
+                identity(media_items, media_chat, allow_protected=True)
+                j["bot_source"] = {
+                    "bot": bot_name,
+                    "payload": payload,
+                    "chat": media_chat,
+                    "mids": [m.id for m in media_items],
+                    "has_preview": bool(has_preview),
+                }
+                return media_items, media_chat
+            except Invalid as exc:
+                last_err = exc
+        raise last_err or Invalid("No bot link returned media directly")
 
     async def _publish_ready_post(self, j, chat, caption_items, *, link_only=True):
         allow_protected = self.source_client() is not self.tg
