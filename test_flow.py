@@ -95,6 +95,8 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.restart()
         self.cmd(f"/filebot add @ExampleBot {A}")
         self.cmd("/filebot use @ExampleBot")
+        self.cmd("/mode preview")
+        self.cmd("/caption keep")
 
     def restart(self):
         self.s = Store(self.path)

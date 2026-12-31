@@ -135,9 +135,13 @@ def queue_keyboard(paused):
 def settings_keyboard(is_owner=True):
     rows = [
         [
+            types.InlineKeyboardButton("▸ ᴍᴏᴅᴇ", callback_data="mode:toggle"),
+            types.InlineKeyboardButton("▸ ᴄᴀᴘᴛɪᴏɴ", callback_data="caption:toggle"),
+        ],
+        [
             types.InlineKeyboardButton("▸ ғɪʟᴇʙᴏᴛs", callback_data="filebot:list"),
             types.InlineKeyboardButton("▸ ᴘᴏsɪᴛɪᴏɴ", callback_data="position:toggle"),
-        ]
+        ],
     ]
     if is_owner:
         rows.append(
@@ -191,7 +195,7 @@ def markup_for_command(store, text, is_owner=True):
     sub = args[1:]
     if cmd == "/start":
         return menu_keyboard(is_owner=is_owner)
-    if cmd in ("/settings", "/source", "/destination", "/position", "/admin", "/filebot"):
+    if cmd in ("/settings", "/source", "/destination", "/position", "/mode", "/caption", "/admin", "/filebot"):
         return settings_keyboard(is_owner=is_owner)
     if cmd == "/queue" and (
         not sub or sub in (["done"], ["pause"], ["resume"])
@@ -213,6 +217,8 @@ def bot_commands_menu():
         types.BotCommand("queue", "View active queue"),
         types.BotCommand("preview", "Resend pending preview"),
         types.BotCommand("confirm", "Approve preview by job ID"),
+        types.BotCommand("mode", "Switch auto or preview mode"),
+        types.BotCommand("caption", "Switch link-only or keep caption"),
         types.BotCommand("destination", "Set destination channel"),
         types.BotCommand("filebot", "Manage Corning bots"),
         types.BotCommand("source", "Manually add or remove source"),
@@ -260,10 +266,13 @@ def startup_message(client, store, cfg, user_session):
     queue_state = "Paused" if store.get("paused") else "Running"
     selected = store.get("selected") or "not set"
     admins_count = len(get_admins(store))
+    mode = store.get("mode", getattr(cfg, "mode", "auto"))
+    caption_mode = store.get("caption_mode", getattr(cfg, "caption_mode", "link"))
     lines = [
         f"Bot restarted and is now online ({bot_name}).",
         f"Time: {now}",
         f"User session: {session_state}",
+        f"Mode: {mode} • Caption: {caption_mode}",
         f"Queue: {queue_state} ({active_count} active"
         + (f", {uncertain_count} uncertain)" if uncertain_count else ")"),
         f"Sources: {len(cfg.sources)} • Destination: {cfg.dest or 'not set'}",
@@ -303,8 +312,12 @@ def settings():
         sources=sources,
         dest=dest,
         position=os.getenv("LINK_POSITION", "after").strip() or "after",
+        mode=os.getenv("PUBLISH_MODE", "auto").strip() or "auto",
+        caption_mode=os.getenv("CAPTION_MODE", "link").strip() or "link",
         owner=int(os.environ["OWNER_ID"].strip()),
     )
+    require(cfg.mode in ("auto", "preview"), "invalid publish mode")
+    require(cfg.caption_mode in ("link", "keep"), "invalid caption mode")
     validate_routes(cfg)
     return cfg
 
@@ -365,9 +378,25 @@ def command(store, cfg, text, resolved_bot=None, actor_id=None):
     if cmd == "/start":
         return (
             "/login • /login qr • /logout • /settings • /source • /destination • "
-            "/position • /filebot • /queue • /preview • /admin • /update\n"
-            "Send private post links directly — source channels auto-fetch when accessible."
+            "/position • /mode • /caption • /filebot • /queue • /preview • /admin • /update\n"
+            "Send private post links directly — sources auto-fetch and posts publish link-only to destination."
         )
+    if cmd == "/mode":
+        require(
+            len(args) == 1 and args[0] in ("auto", "preview"),
+            "Use /mode auto|preview",
+        )
+        store.set("mode", args[0])
+        cfg.mode = args[0]
+        return command(store, cfg, "/settings", actor_id=actor_id)
+    if cmd == "/caption":
+        require(
+            len(args) == 1 and args[0] in ("link", "keep"),
+            "Use /caption link|keep",
+        )
+        store.set("caption_mode", args[0])
+        cfg.caption_mode = args[0]
+        return command(store, cfg, "/settings", actor_id=actor_id)
     if cmd == "/admin":
         admins = get_admins(store)
         if not args or args == ["list"]:
@@ -397,14 +426,18 @@ def command(store, cfg, text, resolved_bot=None, actor_id=None):
         store.set("admins", sorted(admins))
         return f"Admin removed: {uid}"
     if cmd == "/settings":
+        mode = store.get("mode", getattr(cfg, "mode", "auto"))
+        caption_mode = store.get("caption_mode", getattr(cfg, "caption_mode", "link"))
         return (
             f"Sources: {', '.join(map(str, sorted(cfg.sources))) or 'not set'}\n"
-            f"Destination: {cfg.dest or 'not set'}\nPosition: {cfg.position}\n"
+            f"Destination: {cfg.dest or 'not set'}\n"
+            f"Mode: {mode} • Caption: {caption_mode} • Position: {cfg.position}\n"
             f"Admins: {len(get_admins(store))}\n"
             + command(store, cfg, "/filebot list")
             + "\n/source add|remove -100CHANNEL_ID (or just send a post link)"
             "\n/destination set -100CHANNEL_ID"
-            "\n/filebot add @BotUsername -100DATABASE_ID\n/position before|after"
+            "\n/filebot add @BotUsername -100DATABASE_ID"
+            "\n/mode auto|preview • /caption link|keep • /position before|after"
             "\n/admin add|remove USER_ID"
         )
     if cmd == "/source":
@@ -900,6 +933,18 @@ async def main():
                 elif data == "filebot:list":
                     response = command(store, cfg, "/filebot list", actor_id=actor)
                     await query.answer("Filebots")
+                    await edit_panel(query, response, settings_keyboard(is_owner=is_owner))
+                elif data == "mode:toggle":
+                    current = store.get("mode", getattr(cfg, "mode", "auto"))
+                    next_mode = "preview" if current == "auto" else "auto"
+                    response = command(store, cfg, f"/mode {next_mode}", actor_id=actor)
+                    await query.answer(f"Mode: {next_mode}")
+                    await edit_panel(query, response, settings_keyboard(is_owner=is_owner))
+                elif data == "caption:toggle":
+                    current = store.get("caption_mode", getattr(cfg, "caption_mode", "link"))
+                    next_cap = "keep" if current == "link" else "link"
+                    response = command(store, cfg, f"/caption {next_cap}", actor_id=actor)
+                    await query.answer(f"Caption: {next_cap}")
                     await edit_panel(query, response, settings_keyboard(is_owner=is_owner))
                 elif data == "position:toggle":
                     next_pos = "before" if cfg.position == "after" else "after"

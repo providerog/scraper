@@ -1,12 +1,13 @@
 # Corning Media Automation (`scraper`)
 
-Standalone Telegram controller for an owner, authorized admins, and one or more already-deployed Corning bots. Each post requires preview approval before publishing. A Telegram user session can read joined source channels (including forward-restricted sources where the user account has access) without needing bot admin rights on the source.
+Standalone Telegram controller for an owner, authorized admins, and one or more already-deployed Corning bots. By default (`mode=auto`, `caption=link`), it fetches posts from source channels, uploads the exact untouched media to the Corning bot's database channel, strips all original captions/buttons, and immediately publishes the exact same media to the destination channel with **only the Corning fileshare link**.
 
 ## Features
 
+- **Auto-publish + link-only destination (default):** Send a link → bot scrapes source → uploads untouched media to Corning DB (SHA-256 verified) → generates Corning fileshare link → strips all original caption & buttons → publishes directly to destination with **only the link**. Switch anytime via `/mode auto|preview` and `/caption link|keep` (or inline buttons in Settings).
 - **Auto-source fetch:** Set `/destination` and `/filebot use`, then send private post links (`https://t.me/c/<channel>/<msg_id>`, 1–50 links). Accessible source channels are verified and saved automatically without running `/source add` first.
 - **Owner-managed admins:** Authorize or revoke trusted user IDs dynamically (no restart required) with `/admin add|remove|list|clear`. Sensitive actions (`/admin`, `/login`, `/logout`, `/update`) remain strictly owner-only.
-- **Startup / restart alerts:** Whenever the bot starts or restarts, it notifies `OWNER_ID` with bot username, timestamp (IST), user session status, queue summary, sources count, destination, active filebot, and admin count.
+- **Startup / restart alerts:** Whenever the bot starts or restarts, it notifies `OWNER_ID` with bot username, timestamp (IST), user session status, mode/caption, queue summary, sources count, destination, active filebot, and admin count.
 - **Inline-only small-caps UI + `/commands`:** All controls use inline buttons (no persistent bottom reply keyboard; any older cached reply keyboard is automatically removed on restart). `/start` opens the inline menu (`▸ sᴇᴛᴛɪɴɢs`, `▸ ǫᴜᴇᴜᴇ`, `▸ ᴘʀᴇᴠɪᴇᴡ`, `▸ ғɪʟᴇʙᴏᴛs`, plus owner-only `◈ ᴀᴅᴍɪɴs`, `◈ ʟᴏɢɪɴ`, `↻ ᴜᴘᴅᴀᴛᴇ`), and Telegram's `/` command autocomplete menu is registered automatically on startup.
 - **QR & phone login:** `/login` (phone/code/2FA, deletes credential messages before processing) and `/login qr` (auto-refreshing QR login with DC migration). Session strings are encrypted at rest with a key derived from `API_HASH`.
 - **Verified media transfer:** Reuses cached media when Telegram allows it; otherwise downloads via the user session, uploads through the bot to the unprotected Corning database channel, and verifies SHA-256 digests before generating links and before publishing.
@@ -41,16 +42,18 @@ Keep `.env` and `data/` out of Git.
 ## Commands
 
 ### Owner & Authorized Admins
-- `/start` — help summary and keyboard
-- `/settings` — current routes, destination, position, filebots, admin count
+- `/start` — help summary and inline menu
+- `/settings` — current routes, destination, mode, caption mode, position, filebots, admin count
+- `/mode auto|preview` — `auto` (default) publishes straight to destination; `preview` waits for `/confirm ID`
+- `/caption link|keep` — `link` (default) posts only the Corning link on destination; `keep` keeps original caption/buttons
 - `/destination set -100CHANNEL_ID` — set destination channel (bot must be admin with post rights)
 - `/filebot add @BotUsername -100DATABASE_ID` — bind a Corning bot to its unprotected database channel
 - `/filebot use @BotUsername` | `/filebot list` | `/filebot remove @BotUsername` | `/filebot off`
 - `/source add|remove -100CHANNEL_ID` — manually manage sources (optional; sending a post link auto-adds accessible sources)
-- `/position before|after` — place generated Corning link before or after the caption
+- `/position before|after` — place generated Corning link before or after caption (when `caption=keep`)
 - `https://t.me/c/1234567890/42` — submit 1–50 post links
-- `/preview` — resend pending preview
-- `/confirm ID` — approve preview job for publishing
+- `/preview` — resend pending preview (in `preview` mode)
+- `/confirm ID` — approve preview job for publishing (in `preview` mode)
 - `/queue` | `/queue done` | `/queue pause` | `/queue resume` | `/queue cancel` | `/queue discard`
 - `/queue resolve ID` | `/queue resolve ID retry` | `/queue resolve ID cancel` | `/queue resolve ID upload DB_MESSAGE_ID [...]`
 

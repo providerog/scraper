@@ -282,6 +282,101 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
         parsed = await utils.parse_messages(None, msg_list)
         self.assertEqual(parsed, [])
 
+    async def test_auto_publish_link_only_single_and_album(self):
+        from worker import Worker
+
+        src, dest, db = -1001234567890, -1001234567891, -1001234567892
+        url = "https://t.me/c/1234567890/"
+
+        class FakeTG:
+            def __init__(self, album=False):
+                self.album = album
+                self.store = {}
+                self.sent_args = []
+
+            async def get_chat(self, c):
+                return Obj(id=c, type=enums.ChatType.CHANNEL, has_protected_content=False)
+
+            async def get_chat_member(self, c, u):
+                return Obj(
+                    status=enums.ChatMemberStatus.ADMINISTRATOR,
+                    privileges=Obj(can_post_messages=True),
+                    user=Obj(is_bot=True, id=u, username="examplebot"),
+                )
+
+            def msg(self, c, i, file, text):
+                return types.Message(
+                    id=i,
+                    chat=types.Chat(id=c, type=enums.ChatType.CHANNEL),
+                    video=Obj(file_id=file, file_unique_id=file),
+                    caption=text,
+                    media_group_id=99 if self.album else None,
+                    caption_entities=[
+                        types.MessageEntity(
+                            type=enums.MessageEntityType.BOLD, offset=0, length=4
+                        )
+                    ],
+                    reply_markup=types.InlineKeyboardMarkup(
+                        [[types.InlineKeyboardButton("Promo", url="https://example.com")]]
+                    ),
+                )
+
+            async def get_messages(self, c, i, replies=0):
+                if c == src:
+                    return self.msg(c, i, f"vid-{i}", "Original Source Caption")
+                return [self.store[c, k] for k in i]
+
+            async def get_media_group(self, c, i):
+                return [
+                    self.msg(c, 1, "vid-1", "Album Caption 1"),
+                    self.msg(c, 2, "vid-2", "Album Caption 2"),
+                ]
+
+            async def send_cached_media(self, c, file_id, **kwargs):
+                self.sent_args.append((c, file_id, kwargs))
+                mid = 201 + sum(chat == c for chat, _ in self.store)
+                self.store[c, mid] = self.msg(c, mid, file_id, kwargs.get("caption", ""))
+                return self.store[c, mid]
+
+            async def send_media_group(self, c, parts):
+                out = []
+                for p in parts:
+                    self.sent_args.append(
+                        (c, p.media, {"caption": p.caption, "caption_entities": p.caption_entities})
+                    )
+                    mid = 201 + sum(chat == c for chat, _ in self.store)
+                    self.store[c, mid] = self.msg(c, mid, p.media, p.caption)
+                    out.append(self.store[c, mid])
+                return out
+
+        for is_album in (False, True):
+            with tempfile.TemporaryDirectory() as tmp:
+                store = Store(str(Path(tmp) / "queue.sqlite"))
+                self.addCleanup(store.sql.close)
+                with patch.dict(os.environ, self.env, clear=True):
+                    cfg = app.settings()
+                self.assertEqual(cfg.mode, "auto")
+                self.assertEqual(cfg.caption_mode, "link")
+                app.command(store, cfg, f"/filebot add @ExampleBot {db}", 111)
+                app.command(store, cfg, "/filebot use @ExampleBot")
+                tg = FakeTG(album=is_album)
+                worker = Worker(tg, store, cfg)
+                store.enqueue([url + "1"], cfg)
+                res = await worker.tick()
+                self.assertIn("Published", res)
+                self.assertIn("https://t.me/examplebot?start=", res)
+                dest_sends = [s for s in tg.sent_args if s[0] == dest]
+                db_sends = [s for s in tg.sent_args if s[0] == db]
+                self.assertTrue(db_sends[0][2]["caption"].startswith("Original" if not is_album else "Album"))
+                self.assertTrue(dest_sends[0][2]["caption"].startswith("https://t.me/examplebot?start="))
+                self.assertEqual(dest_sends[0][2]["caption_entities"], [])
+                if not is_album:
+                    self.assertIsNone(dest_sends[0][2]["reply_markup"])
+                    self.assertEqual(dest_sends[0][1], "vid-1")
+                else:
+                    self.assertEqual([s[1] for s in dest_sends], ["vid-1", "vid-2"])
+                    self.assertEqual(dest_sends[1][2]["caption"], "")
+
     def test_source_ids_from_links_and_startup_message(self):
         self.assertEqual(
             app.source_ids_from_links(

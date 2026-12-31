@@ -156,6 +156,7 @@ async def send(
     media_messages=None,
     *,
     allow_source_protected=False,
+    link_only=False,
 ):
     source_media = media_messages is None
     media_messages = messages if media_messages is None else media_messages
@@ -168,13 +169,22 @@ async def send(
             media_messages[i], allow_protected=source_media and allow_source_protected
         )
         require(kind == stored_kind, "media type mismatch")
-        fields = caption(m, link if i == index else "", position)
+        if link_only:
+            fields = {
+                "caption": link if i == 0 else "",
+                "caption_entities": [],
+                "parse_mode": enums.ParseMode.DISABLED,
+            }
+            markup = None
+        else:
+            fields = caption(m, link if i == index else "", position)
+            markup = buttons(m)
         if len(messages) == 1:
             return [
                 await client.send_cached_media(
                     chat,
                     item.file_id,
-                    reply_markup=buttons(m),
+                    reply_markup=markup,
                     has_spoiler=bool(m.has_media_spoiler),
                     **fields,
                 )

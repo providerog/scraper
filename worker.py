@@ -143,7 +143,7 @@ class Worker:
         j.update(members=members, digest=digest)
         return items
 
-    async def write(self, j, items, publish=False, media_messages=None):
+    async def write(self, j, items, publish=False, media_messages=None, *, link_only=False):
         field, chat = ("published", j["dest"]) if publish else ("uploads", j["db"])
         self.store.save(j, "Publishing" if publish else "Uploading")
         try:
@@ -155,6 +155,7 @@ class Worker:
                 j["position"],
                 media_messages=media_messages,
                 allow_source_protected=self.source_client() is not self.tg,
+                link_only=publish and link_only,
             )
         except (Invalid, errors.FloodWait, errors.BadRequest, errors.Forbidden):
             self.store.save(j, "Processing", "send rejected")
@@ -243,8 +244,15 @@ class Worker:
             require((token, url) == (j["token"], j["link"]))
         else:
             j.update(token=token, link=url)
-        if j.get("approved"):
-            await self.write(j, items, True, media_messages=stored)
+        mode = self.store.get("mode", getattr(self.cfg, "mode", "preview"))
+        caption_mode = self.store.get(
+            "caption_mode", getattr(self.cfg, "caption_mode", "keep")
+        )
+        link_only = caption_mode == "link"
+        if j.get("approved") or mode == "auto":
+            await self.write(
+                j, items, True, media_messages=stored, link_only=link_only
+            )
             return
         self.store.save(j, "Processing")
         await send(
@@ -255,6 +263,7 @@ class Worker:
             j["position"],
             media_messages=stored,
             allow_source_protected=self.source_client() is not self.tg,
+            link_only=link_only,
         )
         self.store.save(j, "Link generated")
 
@@ -336,4 +345,6 @@ def summary(j):
     text = f"#{j['id']} {j['status']} @{j['bot']} → {j['dest']} {j['reason']}"
     if j["status"] == "Link generated":
         text += f"\n{j['link']}\n/confirm {j['id']} or /queue cancel"
+    elif j["status"] == "Published" and j.get("link"):
+        text += f"\n{j['link']}"
     return text
