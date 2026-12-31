@@ -20,10 +20,11 @@ from mapping import Invalid, require
 from media_transfer import clear_interrupted_downloads
 from queue_store import ACTIVE, LINK, Store, expand_batch_links
 from user_session import UserSession
+from watermark import DEFAULT_POSITION, DEFAULT_TEXT, POSITIONS, normalize_config
 from worker import Worker, summary
 
 IST = timezone(timedelta(hours=5, minutes=30))
-BUILD_VERSION = "v2.7"
+BUILD_VERSION = "v2.8"
 OWNER_ONLY_COMMANDS = {"/login", "/logout", "/admin", "/update"}
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 BANNER_TITLES = {
@@ -36,7 +37,7 @@ BANNER_TITLES = {
 _UI_DIVIDER = "<code>━━━━━━━━━━━━━━━━━━━━</code>"
 _UI_CMD_RE = re.compile(r"(?<![\w/])(/[a-z]{2,15})\b")
 _UI_LABEL_RE = re.compile(
-    r"^(Build|Time|User session|Mode|Caption|Position|Queue|Sources|Destination|Filebot|Filebots|Admins|Status|Selected|Running|Paused|Bot restarted and is now online|Auto-added source\(s\))(?=:|\s|\(|$)",
+    r"^(Build|Time|User session|Mode|Caption|Position|Watermark|Queue|Sources|Destination|Filebot|Filebots|Admins|Status|Selected|Running|Paused|Bot restarted and is now online|Auto-added source\(s\))(?=:|\s|\(|$)",
 )
 
 
@@ -48,7 +49,7 @@ def banner_for_command(text):
     cmd = parts[0].lower().split("@", 1)[0]
     if cmd == "/start":
         return "home"
-    if cmd in ("/settings", "/source", "/destination", "/position", "/mode", "/caption"):
+    if cmd in ("/settings", "/source", "/destination", "/position", "/mode", "/caption", "/watermark"):
         return "settings"
     if cmd in ("/queue", "/batch"):
         return "queue"
@@ -279,6 +280,7 @@ def bot_commands_menu():
         types.BotCommand("queue", "View active queue"),
         types.BotCommand("mode", "Switch auto or preview mode"),
         types.BotCommand("caption", "Switch replace, link, or keep caption"),
+        types.BotCommand("watermark", "DB photo watermark text, position, or off"),
         types.BotCommand("destination", "Set destination channel"),
         types.BotCommand("filebot", "Manage Corning bots"),
         types.BotCommand("source", "Manually add or remove source"),
@@ -328,12 +330,15 @@ def startup_message(client, store, cfg, user_session):
     admins_count = len(get_admins(store))
     mode = store.get("mode", getattr(cfg, "mode", "auto"))
     caption_mode = store.get("caption_mode", getattr(cfg, "caption_mode", "replace"))
+    wm = normalize_config(store.get("watermark"))
+    wm_label = f"ON ({wm['text']}, {wm['position']})" if wm["enabled"] else "OFF"
     lines = [
         f"Bot restarted and is now online ({bot_name}).",
         f"Build: {BUILD_VERSION}",
         f"Time: {now}",
         f"User session: {session_state}",
         f"Mode: {mode} • Caption: {caption_mode}",
+        f"Watermark: {wm_label}",
         f"Queue: {queue_state} ({active_count} active"
         + (f", {uncertain_count} uncertain)" if uncertain_count else ")"),
         f"Sources: {len(cfg.sources)} • Destination: {cfg.dest or 'not set'}",
@@ -458,6 +463,37 @@ def command(store, cfg, text, resolved_bot=None, actor_id=None):
         store.set("caption_mode", args[0])
         cfg.caption_mode = args[0]
         return command(store, cfg, "/settings", actor_id=actor_id)
+    if cmd == "/watermark":
+        wm = normalize_config(store.get("watermark"))
+        if not args or args == ["status"]:
+            state = f"ON ({wm['text']}, {wm['position']})" if wm["enabled"] else f"OFF ({wm['text']}, {wm['position']})"
+            return (
+                f"Watermark: {state}\n"
+                f"Positions: {', '.join(POSITIONS)}\n"
+                "Use /watermark @FreeDish1 • /watermark pos bottom-right • /watermark on|off"
+            )
+        sub = args[0].lower()
+        if sub == "off":
+            wm["enabled"] = False
+            store.set("watermark", wm)
+            return "Watermark: OFF"
+        if sub == "on":
+            wm["enabled"] = True
+            store.set("watermark", wm)
+            return f"Watermark: ON ({wm['text']}, {wm['position']})"
+        if sub == "pos":
+            require(
+                len(args) == 2 and args[1].lower() in POSITIONS,
+                f"Use /watermark pos {'|'.join(POSITIONS)}",
+            )
+            wm["position"] = args[1].lower()
+            store.set("watermark", wm)
+            return f"Watermark position: {wm['position']} ({'ON' if wm['enabled'] else 'OFF'})"
+        new_text = " ".join(args).strip()
+        require(1 <= len(new_text) <= 40, "Watermark text must be 1–40 characters")
+        wm.update(enabled=True, text=new_text)
+        store.set("watermark", wm)
+        return f"Watermark: ON ({wm['text']}, {wm['position']})"
     if cmd == "/admin":
         admins = get_admins(store)
         if not args or args == ["list"]:
@@ -489,17 +525,20 @@ def command(store, cfg, text, resolved_bot=None, actor_id=None):
     if cmd == "/settings":
         mode = store.get("mode", getattr(cfg, "mode", "auto"))
         caption_mode = store.get("caption_mode", getattr(cfg, "caption_mode", "replace"))
+        wm = normalize_config(store.get("watermark"))
+        wm_label = f"ON ({wm['text']}, {wm['position']})" if wm["enabled"] else "OFF"
         return (
             f"Build: {BUILD_VERSION}\n"
             f"Sources: {', '.join(map(str, sorted(cfg.sources))) or 'not set'}\n"
             f"Destination: {cfg.dest or 'not set'}\n"
             f"Mode: {mode} • Caption: {caption_mode} • Position: {cfg.position}\n"
+            f"Watermark: {wm_label}\n"
             f"Admins: {len(get_admins(store))}\n"
             + command(store, cfg, "/filebot list")
             + "\n/source add|remove -100CHANNEL_ID (or just send a post link)"
             "\n/destination set -100CHANNEL_ID"
             "\n/filebot add botusername -100DB_ID [-100DEST_ID]"
-            "\n/mode auto|preview • /caption replace|link|keep • /position before|after"
+            "\n/watermark @FreeDish1 | pos bottom-right | on|off"
             "\n/admin add|remove USER_ID"
         )
     if cmd == "/source":
@@ -730,6 +769,11 @@ async def main():
     cfg.mode = "auto"
     store.set("caption_mode", "replace")
     cfg.caption_mode = "replace"
+    if store.get("watermark") is None:
+        store.set(
+            "watermark",
+            {"enabled": True, "text": DEFAULT_TEXT, "position": DEFAULT_POSITION},
+        )
     for pending_job in store.find("Link generated"):
         pending_job["approved"] = True
         store.save(pending_job, "Queued")

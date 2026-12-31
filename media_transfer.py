@@ -206,6 +206,7 @@ async def verify_hashes(
     *,
     source_client=None,
     source_messages=None,
+    expected_dhashes=None,
 ):
     require(len(messages) == len(expected), "uploaded media count mismatch")
     if source_messages is not None:
@@ -218,6 +219,21 @@ async def verify_hashes(
             if got == want:
                 continue
             kind, db_item = media(db_msg)
+            if kind == "photo" and expected_dhashes and str(index) in expected_dhashes:
+                src_hash, src_size = expected_dhashes[str(index)]
+                try:
+                    db_hash, db_size = await asyncio.to_thread(_dhash, db_path)
+                except Exception:
+                    require(
+                        False,
+                        "Uploaded photo differs from source; link blocked",
+                    )
+                distance = (src_hash ^ db_hash).bit_count()
+                require(
+                    distance <= 10 and _same_aspect_ratio(tuple(src_size), db_size),
+                    f"Uploaded photo differs from source (dhash={distance}); link blocked",
+                )
+                continue
             if source_messages is not None:
                 src_msg = source_messages[index]
                 src_kind, src_item = media(src_msg, allow_protected=True)

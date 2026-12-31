@@ -12,6 +12,7 @@ from mapping import (
     fingerprint,
     identity,
     link_for,
+    media,
     ready_post_parts,
     require,
     send,
@@ -19,8 +20,16 @@ from mapping import (
     send_text_post,
     text_post_fingerprint,
 )
-from media_transfer import download, temp_prefix, upload, verify_hashes
+from media_transfer import (
+    _dhash,
+    download,
+    file_digest,
+    temp_prefix,
+    upload,
+    verify_hashes,
+)
 from source_reader import SourceReader
+from watermark import apply_text_watermark, normalize_config
 
 
 def _has_supported_media(m):
@@ -395,14 +404,41 @@ class Worker:
             j, "Published" if publish else "Processing", uploaded=not publish
         )
 
-    async def upload_from_user(self, j, items, *, media_only=False, media_chat=None):
-        require(self.source_client() is not self.tg, "User account is not connected")
+    async def upload_from_user(
+        self, j, items, *, media_only=False, media_chat=None, watermark=None
+    ):
+        require(
+            watermark or self.source_client() is not self.tg,
+            "User account is not connected",
+        )
         prefix = temp_prefix(getattr(self.user_session, "directory", None))
+        wm_active = bool(watermark and watermark.get("enabled"))
         with tempfile.TemporaryDirectory(prefix=prefix + "transfer-") as directory:
             paths, hashes = await download(
                 self.source_client(), items, directory, "source", allow_protected=True
             )
+            transfer_dhashes = {}
+            if wm_active:
+                for idx, (item_msg, path) in enumerate(zip(items, paths, strict=True)):
+                    kind, _ = media(item_msg, allow_protected=True)
+                    if kind == "photo":
+                        try:
+                            await asyncio.to_thread(
+                                apply_text_watermark,
+                                path,
+                                watermark["text"],
+                                watermark["position"],
+                            )
+                            hashes[idx] = await asyncio.to_thread(file_digest, path)
+                            dh, sz = await asyncio.to_thread(_dhash, path)
+                            transfer_dhashes[str(idx)] = [dh, list(sz)]
+                        except Exception:  # noqa: BLE001 - never block post if watermark fails
+                            pass
             j["transfer_hashes"] = hashes
+            if transfer_dhashes:
+                j["transfer_dhashes"] = transfer_dhashes
+            else:
+                j.pop("transfer_dhashes", None)
             self.store.save(j, "Uploading")
             try:
                 sent = await upload(
@@ -415,6 +451,7 @@ class Worker:
                 )
             except (Invalid, errors.FloodWait, errors.BadRequest, errors.Forbidden):
                 j.pop("transfer_hashes", None)
+                j.pop("transfer_dhashes", None)
                 self.store.save(j, "Processing", "upload rejected")
                 raise
             uploaded_identity = identity(sent, j["db"])
@@ -444,6 +481,7 @@ class Worker:
         caption_mode = self.store.get(
             "caption_mode", getattr(self.cfg, "caption_mode", "keep")
         )
+        watermark = normalize_config(self.store.get("watermark"))
         is_replace = caption_mode == "replace"
         link_only = caption_mode == "link"
         bot_source = j.get("bot_source")
@@ -458,17 +496,30 @@ class Worker:
         if not j["uploads"]:
             require(not j["link"] and not j.get("approved"))
             j.pop("transfer_hashes", None)
+            j.pop("transfer_dhashes", None)
             j.pop("uploaded_identity", None)
-            try:
-                await self.write(
-                    j, items, media_only=upload_media_only, media_chat=media_chat
-                )
-            except errors.BadRequest:
-                if self.source_client() is self.tg:
-                    raise
+            has_db_photo = any(
+                media(m, allow_protected=True)[0] == "photo" for m in items
+            )
+            if watermark["enabled"] and has_db_photo:
                 await self.upload_from_user(
-                    j, items, media_only=upload_media_only, media_chat=media_chat
+                    j,
+                    items,
+                    media_only=upload_media_only,
+                    media_chat=media_chat,
+                    watermark=watermark,
                 )
+            else:
+                try:
+                    await self.write(
+                        j, items, media_only=upload_media_only, media_chat=media_chat
+                    )
+                except errors.BadRequest:
+                    if self.source_client() is self.tg:
+                        raise
+                    await self.upload_from_user(
+                        j, items, media_only=upload_media_only, media_chat=media_chat
+                    )
         self.store.receipt(j)
         ids = j["uploads"]
         stored = await self.tg.get_messages(j["db"], ids, replies=0)
@@ -482,6 +533,7 @@ class Worker:
                 temp_prefix(getattr(self.user_session, "directory", None)),
                 source_client=self.source_client(),
                 source_messages=items,
+                expected_dhashes=j.get("transfer_dhashes"),
             )
         else:
             require(
@@ -582,6 +634,7 @@ class Worker:
                 temp_prefix(getattr(self.user_session, "directory", None)),
                 source_client=self.source_client(),
                 source_messages=items,
+                expected_dhashes=j.get("transfer_dhashes"),
             )
             j["uploaded_identity"] = actual
         else:

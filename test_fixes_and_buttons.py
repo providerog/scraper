@@ -1129,6 +1129,55 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("*@meloni_robot -1003992019843", res)
         self.assertIn("Destination: -1004444444444", res)
 
+    async def test_db_photo_watermark_and_command(self):
+        from PIL import Image
+        from media_transfer import _dhash, file_digest, verify_hashes
+        from watermark import apply_text_watermark
+
+        # Command lifecycle.
+        self.assertIn("OFF", app.command(self.store, self.cfg, "/watermark"))
+        self.assertIn("ON (@FreeDish1, bottom-right)", app.command(self.store, self.cfg, "/watermark @FreeDish1"))
+        self.assertIn("top-left", app.command(self.store, self.cfg, "/watermark pos top-left"))
+        self.assertEqual(app.command(self.store, self.cfg, "/watermark off"), "Watermark: OFF")
+        self.assertIn("ON (@FreeDish1, top-left)", app.command(self.store, self.cfg, "/watermark on"))
+        self.assertIn("Watermark: ON (@FreeDish1, top-left)", app.command(self.store, self.cfg, "/settings"))
+        self.assertEqual(app.banner_for_command("/watermark @FreeDish1"), "settings")
+
+        # Image rendering actually changes corner pixels and preserves dimensions.
+        with tempfile.TemporaryDirectory() as tmp:
+            img_path = Path(tmp) / "sample.jpg"
+            Image.new("RGB", (640, 360), (40, 90, 180)).save(img_path, format="JPEG", quality=95)
+            before_sha = file_digest(img_path)
+            apply_text_watermark(img_path, "@FreeDish1", "bottom-right")
+            after_sha = file_digest(img_path)
+            self.assertNotEqual(before_sha, after_sha)
+            with Image.open(img_path) as out:
+                self.assertEqual(out.size, (640, 360))
+
+            # verify_hashes uses expected_dhashes directly without calling source_client.
+            recompressed = Path(tmp) / "recomp.jpg"
+            with Image.open(img_path) as out:
+                out.save(recompressed, format="JPEG", quality=60)
+            dh, sz = _dhash(img_path)
+            msg = types.Message(
+                id=5,
+                chat=types.Chat(id=-1001, type=enums.ChatType.CHANNEL),
+                photo=Obj(file_id="p1", file_unique_id="u1"),
+            )
+
+            class FakeBot:
+                async def download_media(self, m, file_name):
+                    Path(file_name).write_bytes(recompressed.read_bytes())
+                    return file_name
+
+            await verify_hashes(
+                FakeBot(),
+                [msg],
+                ["different-bytes-hash"],
+                "test-wm-",
+                expected_dhashes={"0": [dh, list(sz)]},
+            )
+
     def test_prepare_bot_session_persists_and_invalidates_on_token_change(self):
         with tempfile.TemporaryDirectory() as tmp:
             data_dir = Path(tmp)
