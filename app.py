@@ -24,7 +24,7 @@ from watermark import DEFAULT_POSITION, DEFAULT_TEXT, POSITIONS, normalize_confi
 from worker import Worker, summary
 
 IST = timezone(timedelta(hours=5, minutes=30))
-BUILD_VERSION = "v2.8"
+BUILD_VERSION = "v2.9"
 OWNER_ONLY_COMMANDS = {"/login", "/logout", "/admin", "/update"}
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 BANNER_TITLES = {
@@ -798,7 +798,7 @@ async def main():
     user_session = UserSession(
         session_directory, int(os.environ["API_ID"]), os.environ["API_HASH"]
     )
-    worker = Worker(client, store, cfg, user_session)
+    worker = Worker(client, store, cfg, user_session, check_cache_ttl=60)
     operation_lock = asyncio.Lock()
     qr_task = None
 
@@ -1384,7 +1384,7 @@ async def main():
                                 store.set("update", {})
                 except Exception as exc:  # noqa: BLE001 - keep queue alive after notification errors
                     print("Notification failed:", type(exc).__name__, flush=True)
-            await asyncio.sleep(0.05 if result else 0.5)
+            await asyncio.sleep(1.5 if result else 0.5)
 
     async def health():
         while client.is_connected:

@@ -37,9 +37,11 @@ def _has_supported_media(m):
 
 
 class Worker:
-    def __init__(self, client, store, config, user_session=None):
+    def __init__(self, client, store, config, user_session=None, *, check_cache_ttl=0):
         self.tg, self.store, self.cfg = client, store, config
         self.user_session = user_session
+        self._check_cache_ttl = max(0, check_cache_ttl)
+        self._check_cache = {}
 
     def source_client(self):
         client = self.user_session.client if self.user_session else None
@@ -94,6 +96,12 @@ class Worker:
         require(
             self.cfg.bindings.get(j["bot"]) == [j["uid"], j["db"]], "untrusted database"
         )
+        cache_key = (j["src"], j["db"], j["dest"], j["bot"], j["uid"], id(self.source_client()))
+        if self._check_cache_ttl > 0:
+            now = asyncio.get_running_loop().time()
+            expires = self._check_cache.get(cache_key)
+            if expires and now < expires:
+                return
         await self.check_source(j["src"])
         for cid in (j["db"], j["dest"]):
             chat = await self.tg.get_chat(cid)
@@ -111,8 +119,10 @@ class Worker:
             and (bot.username or "").lower() == j["bot"],
             "Corning identity mismatch",
         )
+        if self._check_cache_ttl > 0:
+            self._check_cache[cache_key] = asyncio.get_running_loop().time() + self._check_cache_ttl
 
-    async def fetch_from_bot(self, bot_username, payload, *, timeout=35, settle=1.5):
+    async def fetch_from_bot(self, bot_username, payload, *, timeout=40, settle=1.8):
         """Send /start <payload> to an old file-sharing bot via user session and collect returned media."""
         source = self.source_client()
         require(
@@ -141,14 +151,26 @@ class Worker:
         last_found_at = None
         found = {}
         while loop.time() < deadline:
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(2.0)
             new_this_poll = False
-            async for m in source.get_chat_history(bot_username, limit=100):
+            page_limit = 25
+            seen_in_poll = 0
+            hit_old = False
+            async for m in source.get_chat_history(bot_username, limit=page_limit):
+                seen_in_poll += 1
                 if m.id <= last_id:
+                    hit_old = True
                     break
                 if not m.outgoing and _has_supported_media(m) and m.id not in found:
                     found[m.id] = m
                     new_this_poll = True
+            if not hit_old and seen_in_poll == page_limit:
+                async for m in source.get_chat_history(bot_username, limit=100):
+                    if m.id <= last_id:
+                        break
+                    if not m.outgoing and _has_supported_media(m) and m.id not in found:
+                        found[m.id] = m
+                        new_this_poll = True
             if new_this_poll:
                 last_found_at = loop.time()
             elif found and last_found_at is not None and (loop.time() - last_found_at) >= settle:
@@ -650,7 +672,12 @@ class Worker:
                 await self.step(j)
                 break
             except Exception as exc:  # noqa: BLE001 - keep queue alive and sanitize errors
-                reason = str(exc) if isinstance(exc, Invalid) else type(exc).__name__
+                if isinstance(exc, Invalid):
+                    reason = str(exc)
+                elif isinstance(exc, errors.FloodWait):
+                    reason = f"FloodWait ({exc.value}s)"
+                else:
+                    reason = type(exc).__name__
                 if isinstance(exc, TypeError):
                     frame = traceback.extract_tb(exc.__traceback__)[-1]
                     reason += f" ({Path(frame.filename).name}:{frame.lineno}, {frame.name})"
@@ -665,7 +692,7 @@ class Worker:
                     break
                 self.store.save(j, "Processing", reason)
                 await asyncio.sleep(
-                    exc.value if isinstance(exc, errors.FloodWait) else 2**attempt
+                    (exc.value + 2) if isinstance(exc, errors.FloodWait) else 2**attempt
                 )
         return summary(j)
 
