@@ -24,7 +24,7 @@ from watermark import DEFAULT_POSITION, DEFAULT_TEXT, POSITIONS, normalize_confi
 from worker import Worker, summary
 
 IST = timezone(timedelta(hours=5, minutes=30))
-BUILD_VERSION = "v2.12"
+BUILD_VERSION = "v2.13"
 OWNER_ONLY_COMMANDS = {"/login", "/logout", "/admin", "/update"}
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 BANNER_TITLES = {
@@ -37,7 +37,7 @@ BANNER_TITLES = {
 _UI_DIVIDER = "<code>━━━━━━━━━━━━━━━━━━━━</code>"
 _UI_CMD_RE = re.compile(r"(?<![\w/])(/[a-z]{2,15})\b")
 _UI_LABEL_RE = re.compile(
-    r"^(Build|Time|User session|Mode|Caption|Position|Watermark|Queue|Sources|Destination|Filebot|Filebots|Admins|Status|Selected|Running|Paused|Bot restarted and is now online|Auto-added source\(s\))(?=:|\s|\(|$)",
+    r"^(Build|Time|User session|Mode|Caption|Position|Watermark|Watch|Batch progress|Published|Failed IDs|Queue|Sources|Destination|Filebot|Filebots|Admins|Status|Selected|Running|Paused|Bot restarted and is now online|Auto-added source\(s\))(?=:|\s|\(|$)",
 )
 
 
@@ -49,7 +49,7 @@ def banner_for_command(text):
     cmd = parts[0].lower().split("@", 1)[0]
     if cmd == "/start":
         return "home"
-    if cmd in ("/settings", "/source", "/destination", "/position", "/mode", "/caption", "/watermark"):
+    if cmd in ("/settings", "/source", "/destination", "/position", "/mode", "/caption", "/watermark", "/watch"):
         return "settings"
     if cmd in ("/queue", "/batch"):
         return "queue"
@@ -177,22 +177,82 @@ def preview_keyboard(job):
     )
 
 
-def queue_keyboard(paused):
+_TRANSIENT_FAILURE_TOKENS = (
+    "floodwait",
+    "timeout",
+    "timedout",
+    "internalservererror",
+    "oserror",
+    "connection",
+    "network",
+    "slowmodewait",
+    "serviceunavailable",
+    "badgateway",
+)
+
+
+def _is_transient_failure(reason):
+    low = (reason or "").lower()
+    return any(tok in low for tok in _TRANSIENT_FAILURE_TOKENS)
+
+
+def batch_progress_text(stats, *, paused=False, auto_retrying=0):
+    total = stats["total"]
+    done = stats["done"]
+    pct = int(round(100 * done / total)) if total else 0
+    filled = int(round(10 * done / total)) if total else 0
+    bar = "█" * filled + "░" * (10 - filled)
+    lines = [
+        f"Batch progress: #{stats['first_id']}–#{stats['last_id']}",
+        f"[{bar}] {done}/{total} ({pct}%)",
+        (
+            f"Published: {stats['published']} • Failed: {stats['failed']} • "
+            f"Skipped: {stats['skipped']} • Uncertain: {stats['uncertain']}"
+        ),
+    ]
+    if stats["cancelled"]:
+        lines[-1] += f" • Cancelled: {stats['cancelled']}"
+    if stats["failed_ids"]:
+        shown = ", ".join(f"#{i}" for i in stats["failed_ids"][:15])
+        extra = f" (+{len(stats['failed_ids']) - 15} more)" if len(stats["failed_ids"]) > 15 else ""
+        lines.append(f"Failed IDs: {shown}{extra}")
+    if auto_retrying:
+        lines.append(f"Auto-retrying {auto_retrying} failed job(s)...")
+    elif stats["active"] == 0:
+        lines.append("Batch completed.")
+    elif paused:
+        lines.append("Waiting for verification (auto-checking)...")
+    else:
+        lines.append(f"Running ({stats['active']} left)...")
+    return "\n".join(lines)
+
+
+def queue_keyboard(paused, has_failed=False):
     toggle_label = "▸ ʀᴇsᴜᴍᴇ" if paused else "⏸ ᴘᴀᴜsᴇ"
     toggle_data = "queue:resume" if paused else "queue:pause"
-    return types.InlineKeyboardMarkup(
+    rows = [
         [
+            types.InlineKeyboardButton(toggle_label, callback_data=toggle_data),
+            types.InlineKeyboardButton("↻ ʀᴇғʀᴇsʜ", callback_data="queue:refresh"),
+        ],
+    ]
+    if has_failed:
+        rows.append(
             [
-                types.InlineKeyboardButton(toggle_label, callback_data=toggle_data),
-                types.InlineKeyboardButton("↻ ʀᴇғʀᴇsʜ", callback_data="queue:refresh"),
-            ],
+                types.InlineKeyboardButton("↻ ʀᴇᴛʀʏ ғᴀɪʟᴇᴅ", callback_data="queue:retryfailed"),
+                types.InlineKeyboardButton("◈ ᴄᴏᴍᴘʟᴇᴛᴇᴅ", callback_data="queue:done"),
+            ]
+        )
+        rows.append([types.InlineKeyboardButton("◂ ᴍᴇɴᴜ", callback_data="menu:home")])
+    else:
+        rows.append(
             [
                 types.InlineKeyboardButton("◈ ᴄᴏᴍᴘʟᴇᴛᴇᴅ", callback_data="queue:done"),
                 types.InlineKeyboardButton("◂ ᴍᴇɴᴜ", callback_data="menu:home"),
-            ],
-            [types.InlineKeyboardButton("✕ ᴄʟᴏsᴇ", callback_data="ui:close")],
-        ]
-    )
+            ]
+        )
+    rows.append([types.InlineKeyboardButton("✕ ᴄʟᴏsᴇ", callback_data="ui:close")])
+    return types.InlineKeyboardMarkup(rows)
 
 
 def settings_keyboard(is_owner=True):
@@ -257,12 +317,12 @@ def markup_for_command(store, text, is_owner=True):
     sub = args[1:]
     if cmd == "/start":
         return menu_keyboard(is_owner=is_owner)
-    if cmd in ("/settings", "/source", "/destination", "/position", "/mode", "/caption", "/admin", "/filebot"):
+    if cmd in ("/settings", "/source", "/destination", "/position", "/mode", "/caption", "/admin", "/filebot", "/watch"):
         return settings_keyboard(is_owner=is_owner)
     if cmd == "/queue" and (
-        not sub or sub in (["done"], ["pause"], ["resume"])
+        not sub or sub in (["done"], ["pause"], ["resume"], ["retryfailed"], ["retry-failed"])
     ):
-        return queue_keyboard(bool(store.get("paused")))
+        return queue_keyboard(bool(store.get("paused")), has_failed=bool(store.find("Failed")))
     if cmd == "/update":
         return update_keyboard(store.get("update", {}).get("state"))
     if cmd == "/preview":
@@ -276,6 +336,7 @@ def bot_commands_menu():
     return [
         types.BotCommand("start", "Open inline control menu"),
         types.BotCommand("batch", "Queue a range of posts (first last)"),
+        types.BotCommand("watch", "Auto-monitor sources (on/off/status)"),
         types.BotCommand("settings", "Show routes and settings"),
         types.BotCommand("queue", "View active queue"),
         types.BotCommand("mode", "Switch auto or preview mode"),
@@ -332,13 +393,17 @@ def startup_message(client, store, cfg, user_session):
     caption_mode = store.get("caption_mode", getattr(cfg, "caption_mode", "replace"))
     wm = normalize_config(store.get("watermark"))
     wm_label = f"ON ({wm['text']}, {wm['position']})" if wm["enabled"] else "OFF"
+    watch_label = "ON" if store.get("watch_enabled") else "OFF"
+    paused_reason = store.get("paused_reason")
+    if store.get("paused") and isinstance(paused_reason, dict) and paused_reason.get("kind") == "verification":
+        queue_state = f"Paused (verification #{paused_reason.get('job_id')})"
     lines = [
         f"Bot restarted and is now online ({bot_name}).",
         f"Build: {BUILD_VERSION}",
         f"Time: {now}",
         f"User session: {session_state}",
         f"Mode: {mode} • Caption: {caption_mode}",
-        f"Watermark: {wm_label}",
+        f"Watermark: {wm_label} • Watch: {watch_label}",
         f"Queue: {queue_state} ({active_count} active"
         + (f", {uncertain_count} uncertain)" if uncertain_count else ")"),
         f"Sources: {len(cfg.sources)} • Destination: {cfg.dest or 'not set'}",
@@ -444,9 +509,28 @@ def command(store, cfg, text, resolved_bot=None, actor_id=None):
     if cmd == "/start":
         return (
             "/login • /login qr • /logout • /settings • /source • /destination • "
-            "/position • /mode • /caption • /filebot • /queue • /batch • /admin • /update\n"
+            "/position • /mode • /caption • /watermark • /watch • /filebot • /queue • /batch • /admin • /update\n"
             "Send private post links directly (auto-publishes without confirm) or use /batch <first_link> <last_link>."
         )
+    if cmd == "/watch":
+        enabled = bool(store.get("watch_enabled"))
+        cursors = store.get("watch_cursors", {})
+        if not args or args == ["status"]:
+            return (
+                f"Watch: {'ON' if enabled else 'OFF'}\n"
+                f"Sources: {len(cfg.sources)} • Tracked cursors: {len(cursors)}\n"
+                "Checks every 45s for new posts (skips old history on first run).\n"
+                "Use /watch on • /watch off • /watch status"
+            )
+        sub = args[0].lower()
+        require(len(args) == 1 and sub in ("on", "off"), "Use /watch on|off|status")
+        store.set("watch_enabled", sub == "on")
+        if sub == "on":
+            return (
+                f"Watch: ON ({len(cfg.sources)} source(s))\n"
+                "New posts will be queued automatically after initial cursor sync."
+            )
+        return "Watch: OFF"
     if cmd == "/mode":
         require(
             len(args) == 1 and args[0] in ("auto", "preview"),
@@ -527,18 +611,20 @@ def command(store, cfg, text, resolved_bot=None, actor_id=None):
         caption_mode = store.get("caption_mode", getattr(cfg, "caption_mode", "replace"))
         wm = normalize_config(store.get("watermark"))
         wm_label = f"ON ({wm['text']}, {wm['position']})" if wm["enabled"] else "OFF"
+        watch_label = "ON" if store.get("watch_enabled") else "OFF"
         return (
             f"Build: {BUILD_VERSION}\n"
             f"Sources: {', '.join(map(str, sorted(cfg.sources))) or 'not set'}\n"
             f"Destination: {cfg.dest or 'not set'}\n"
             f"Mode: {mode} • Caption: {caption_mode} • Position: {cfg.position}\n"
-            f"Watermark: {wm_label}\n"
+            f"Watermark: {wm_label} • Watch: {watch_label}\n"
             f"Admins: {len(get_admins(store))}\n"
             + command(store, cfg, "/filebot list")
             + "\n/source add|remove -100CHANNEL_ID (or just send a post link)"
             "\n/destination set -100CHANNEL_ID"
             "\n/filebot add botusername -100DB_ID [-100DEST_ID]"
             "\n/watermark @FreeDish1 | pos bottom-right | on|off"
+            "\n/watch on|off|status"
             "\n/admin add|remove USER_ID"
         )
     if cmd == "/source":
@@ -705,7 +791,12 @@ def command(store, cfg, text, resolved_bot=None, actor_id=None):
         )
     if args in (["pause"], ["resume"]):
         store.set("paused", args == ["pause"])
+        store.set("paused_reason", None)
         return "Paused after current operation" if store.get("paused") else "Running"
+    if args in (["retryfailed"], ["retry-failed"]):
+        count = store.retry_failed()
+        require(count > 0, "no failed jobs")
+        return f"Re-queued {count} failed job(s)."
     if args in (["cancel"], ["discard"]):
         waiting = [j for j in jobs if j["status"] in ("Queued", "Link generated")]
         require(waiting, "no waiting job")
@@ -774,6 +865,8 @@ async def main():
             "watermark",
             {"enabled": True, "text": DEFAULT_TEXT, "position": DEFAULT_POSITION},
         )
+    if store.get("watch_enabled") is None:
+        store.set("watch_enabled", True)
     for pending_job in store.find("Link generated"):
         pending_job["approved"] = True
         store.save(pending_job, "Queued")
@@ -1232,13 +1325,19 @@ async def main():
                     response = command(store, cfg, "/queue", actor_id=actor)
                     await query.answer("Refreshed")
                     await edit_panel(
-                        query, response, queue_keyboard(bool(store.get("paused"))), banner="queue"
+                        query,
+                        response,
+                        queue_keyboard(bool(store.get("paused")), has_failed=bool(store.find("Failed"))),
+                        banner="queue",
                     )
                 elif data == "queue:done":
                     response = command(store, cfg, "/queue done", actor_id=actor)
                     await query.answer("Completed jobs")
                     await edit_panel(
-                        query, response, queue_keyboard(bool(store.get("paused"))), banner="queue"
+                        query,
+                        response,
+                        queue_keyboard(bool(store.get("paused")), has_failed=bool(store.find("Failed"))),
+                        banner="queue",
                     )
                 elif data in ("queue:pause", "queue:resume"):
                     action = data.split(":", 1)[1]
@@ -1246,7 +1345,20 @@ async def main():
                     response = command(store, cfg, "/queue", actor_id=actor)
                     await query.answer("Paused" if action == "pause" else "Running")
                     await edit_panel(
-                        query, response, queue_keyboard(bool(store.get("paused"))), banner="queue"
+                        query,
+                        response,
+                        queue_keyboard(bool(store.get("paused")), has_failed=bool(store.find("Failed"))),
+                        banner="queue",
+                    )
+                elif data == "queue:retryfailed":
+                    msg = command(store, cfg, "/queue retryfailed", actor_id=actor)
+                    response = msg + "\n\n" + command(store, cfg, "/queue", actor_id=actor)
+                    await query.answer(msg)
+                    await edit_panel(
+                        query,
+                        response,
+                        queue_keyboard(bool(store.get("paused")), has_failed=bool(store.find("Failed"))),
+                        banner="queue",
                     )
                 elif data == "settings:refresh":
                     response = command(store, cfg, "/settings", actor_id=actor)
@@ -1355,36 +1467,232 @@ async def main():
             except Exception:
                 pass
 
+    async def update_batch_card(batch_id, stats, *, paused=False, auto_retrying=0):
+        text = batch_progress_text(stats, paused=paused, auto_retrying=auto_retrying)
+        styled = format_ui_html(text, "queue")
+        cards = dict(store.get("batch_cards", {}))
+        card = cards.get(batch_id)
+        if card and hasattr(client, "edit_message_text"):
+            try:
+                await client.edit_message_text(
+                    card["chat_id"],
+                    card["msg_id"],
+                    styled,
+                    parse_mode=enums.ParseMode.HTML,
+                    disable_web_page_preview=True,
+                )
+                return
+            except errors.MessageNotModified:
+                return
+            except errors.FloodWait:
+                return
+            except (TypeError, errors.BadRequest):
+                pass
+        sent = None
+        try:
+            sent = await _send_html_text(cfg.owner, styled, None, enums.ParseMode.HTML)
+        except (TypeError, errors.BadRequest):
+            sent = await _send_html_text(cfg.owner, text, None, None)
+        if sent is not None and getattr(sent, "id", None):
+            cards[batch_id] = {"chat_id": cfg.owner, "msg_id": sent.id}
+            while len(cards) > 20:
+                cards.pop(next(iter(cards)))
+            store.set("batch_cards", cards)
+
     async def loop():
         while True:
             preview_markup = None
+            tick_batch_id = None
+            tick_job_id = None
+            pause_alert = None
+            batch_update = None
+            is_update_msg = False
             async with operation_lock:
                 update = store.get("update", {})
                 if update.get("state") in ("requested", "running", "replacing"):
                     result = None
                 elif update.get("state") in ("done", "failed"):
                     result = update.get("message") or "Update finished"
+                    is_update_msg = True
                 else:
+                    paused_reason = store.get("paused_reason")
+                    if (
+                        store.get("paused")
+                        and isinstance(paused_reason, dict)
+                        and paused_reason.get("kind") == "verification"
+                        and time.time() >= float(paused_reason.get("next_check_at", 0))
+                    ):
+                        store.set("paused", False)
+                    active_before = store.find(*ACTIVE)
+                    if active_before and active_before[0]["status"] == "Queued":
+                        tick_job_id = active_before[0]["id"]
+                        tick_batch_id = active_before[0].get("batch_id")
                     result = await worker.tick()
                     if result:
-                        active_jobs = store.find(*ACTIVE)
+                        paused_reason = store.get("paused_reason")
                         if (
-                            active_jobs
-                            and active_jobs[0]["status"] == "Link generated"
-                            and active_jobs[0].get("link")
-                            and result == summary(active_jobs[0])
+                            store.get("paused")
+                            and isinstance(paused_reason, dict)
+                            and paused_reason.get("kind") == "verification"
+                            and paused_reason.get("job_id") == tick_job_id
                         ):
-                            preview_markup = preview_keyboard(active_jobs[0])
-            if result and not result.endswith("skipped album item"):
+                            if not paused_reason.get("notified"):
+                                src_id = paused_reason.get("src", 0)
+                                post_ref = (
+                                    f"https://t.me/c/{abs(src_id) - 1000000000000}/{paused_reason.get('mid')}"
+                                    if src_id < -1000000000000
+                                    else str(src_id)
+                                )
+                                pause_alert = (
+                                    f"Verification pending — auto-waiting at #{paused_reason['job_id']}.\n"
+                                    f"Post: {post_ref}\n"
+                                    f"Reason: {paused_reason.get('reason', 'did not send media directly')}\n"
+                                    "Verify in your Telegram account — bot checks again automatically every 45–120s and continues on its own."
+                                )
+                                updated_reason = dict(paused_reason, notified=True)
+                                store.set("paused_reason", updated_reason)
+                            if tick_batch_id:
+                                stats = store.batch_stats(tick_batch_id)
+                                if stats["total"] > 1:
+                                    batch_update = (tick_batch_id, stats, True, 0)
+                        else:
+                            active_jobs = store.find(*ACTIVE)
+                            if (
+                                active_jobs
+                                and active_jobs[0]["status"] == "Link generated"
+                                and active_jobs[0].get("link")
+                                and result == summary(active_jobs[0])
+                            ):
+                                preview_markup = preview_keyboard(active_jobs[0])
+                            if tick_batch_id:
+                                stats = store.batch_stats(tick_batch_id)
+                                auto_retrying = 0
+                                if stats["active"] == 0 and stats["failed_ids"]:
+                                    for fid in stats["failed_ids"]:
+                                        fj = store.job(fid)
+                                        if (
+                                            fj.get("auto_retries", 0) < 2
+                                            and _is_transient_failure(fj.get("reason", ""))
+                                        ):
+                                            fj["auto_retries"] = fj.get("auto_retries", 0) + 1
+                                            fj["approved"] = False
+                                            fj.pop("bot_source", None)
+                                            store.save(fj, "Queued", "auto-retry")
+                                            auto_retrying += 1
+                                    if auto_retrying:
+                                        stats = store.batch_stats(tick_batch_id)
+                                if stats["total"] > 1:
+                                    batch_update = (
+                                        tick_batch_id,
+                                        stats,
+                                        bool(store.get("paused")),
+                                        auto_retrying,
+                                    )
+            if batch_update:
                 try:
-                    await notify(result, reply_markup=preview_markup)
-                    if update.get("state") in ("done", "failed"):
-                        async with operation_lock:
-                            if store.get("update", {}).get("id") == update.get("id"):
-                                store.set("update", {})
+                    await update_batch_card(
+                        batch_update[0],
+                        batch_update[1],
+                        paused=batch_update[2],
+                        auto_retrying=batch_update[3],
+                    )
+                except Exception as exc:  # noqa: BLE001 - keep queue alive after card errors
+                    print("Batch card update failed:", type(exc).__name__, flush=True)
+            if pause_alert:
+                try:
+                    await notify(pause_alert, banner="queue")
                 except Exception as exc:  # noqa: BLE001 - keep queue alive after notification errors
-                    print("Notification failed:", type(exc).__name__, flush=True)
+                    print("Pause alert failed:", type(exc).__name__, flush=True)
+            elif result and not result.endswith("skipped album item"):
+                suppress_batch_item = (
+                    batch_update is not None
+                    and not is_update_msg
+                    and preview_markup is None
+                    and " Uncertain " not in result
+                )
+                if not suppress_batch_item:
+                    try:
+                        await notify(result, reply_markup=preview_markup)
+                        if is_update_msg:
+                            async with operation_lock:
+                                if store.get("update", {}).get("id") == update.get("id"):
+                                    store.set("update", {})
+                    except Exception as exc:  # noqa: BLE001 - keep queue alive after notification errors
+                        print("Notification failed:", type(exc).__name__, flush=True)
             await asyncio.sleep(1.5 if result else 0.5)
+
+    async def watch_loop():
+        await asyncio.sleep(10)
+        while client.is_connected:
+            sleep_for = 45
+            try:
+                async with operation_lock:
+                    update = store.get("update", {})
+                    source = worker.source_client()
+                    ready = (
+                        bool(store.get("watch_enabled"))
+                        and not store.get("paused")
+                        and update.get("state") not in ("requested", "running", "replacing")
+                        and cfg.dest is not None
+                        and store.get("selected") in store.get("bots", {})
+                        and source is not client
+                        and bool(cfg.sources)
+                    )
+                    if ready:
+                        cursors = dict(store.get("watch_cursors", {}))
+                        changed = False
+                        for src in sorted(cfg.sources):
+                            if src >= -1000000000000:
+                                continue
+                            try:
+                                recent = []
+                                async for m in source.get_chat_history(src, limit=10):
+                                    recent.append(m)
+                            except errors.FloodWait as exc:
+                                sleep_for = max(sleep_for, int(getattr(exc, "value", 30)) + 5)
+                                break
+                            except Exception as exc:  # noqa: BLE001 - skip unavailable channel
+                                print("Watch poll error:", type(exc).__name__, flush=True)
+                                continue
+                            if not recent:
+                                continue
+                            max_id = max(m.id for m in recent)
+                            key = str(src)
+                            if key not in cursors:
+                                cursors[key] = max_id
+                                changed = True
+                                continue
+                            last_mid = int(cursors[key])
+                            if max_id <= last_mid:
+                                continue
+                            new_msgs = sorted(
+                                (
+                                    m
+                                    for m in recent
+                                    if m.id > last_mid and not getattr(m, "service", None) and not getattr(m, "empty", False)
+                                ),
+                                key=lambda m: m.id,
+                            )
+                            seen_groups = set()
+                            ch = abs(src) - 1000000000000
+                            links = []
+                            for m in new_msgs:
+                                gid = getattr(m, "media_group_id", None)
+                                if gid is not None:
+                                    if gid in seen_groups:
+                                        continue
+                                    seen_groups.add(gid)
+                                links.append(f"https://t.me/c/{ch}/{m.id}")
+                            cursors[key] = max_id
+                            changed = True
+                            if links:
+                                queued = store.enqueue(links, cfg)
+                                print(f"Watch queued from {src}: {queued}", flush=True)
+                        if changed:
+                            store.set("watch_cursors", cursors)
+            except Exception as exc:  # noqa: BLE001 - keep monitor loop alive
+                print("Watch loop error:", type(exc).__name__, flush=True)
+            await asyncio.sleep(sleep_for)
 
     async def health():
         while client.is_connected:
@@ -1425,7 +1733,7 @@ async def main():
                         )
                     except Exception as exc:  # noqa: BLE001 - never block startup on notification errors
                         print("Startup notify failed:", type(exc).__name__, flush=True)
-                    tasks = [asyncio.create_task(fn()) for fn in (loop, health, idle)]
+                    tasks = [asyncio.create_task(fn()) for fn in (loop, watch_loop, health, idle)]
                     done, pending = await asyncio.wait(
                         tasks, return_when=asyncio.FIRST_COMPLETED
                     )

@@ -1479,3 +1479,209 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(replies[2][0], 2)
         self.assertIn("#1", replies[2][1])
         self.assertIn("Auto-added source(s)</b>: -1003664590902", replies[2][1])
+
+    async def test_verification_pause_resume_and_retry_flow(self):
+        from worker import Worker
+
+        src, dest, db, old_bot_chat = -1001234567890, -1001234567891, -1001234567892, 999888
+        old_link = "https://t.me/GATE_BOT?start=Z2V0LTEyMw"
+        src_msg = types.Message(
+            id=5,
+            chat=types.Chat(id=src, type=enums.ChatType.CHANNEL),
+            text=old_link,
+        )
+
+        class FakeUser:
+            is_connected = True
+            is_initialized = True
+
+            def __init__(self):
+                self.verified = False
+                self.started = []
+                self.last_msg = types.Message(
+                    id=1,
+                    chat=types.Chat(id=old_bot_chat, type=enums.ChatType.BOT),
+                    text="hi",
+                    outgoing=False,
+                )
+                self.next_id = 2
+
+            async def get_chat(self, channel):
+                return Obj(id=channel, type=enums.ChatType.CHANNEL, has_protected_content=False)
+
+            async def get_chat_member(self, channel, who):
+                return Obj(status=enums.ChatMemberStatus.MEMBER)
+
+            async def get_chat_history(self, target, limit=1):
+                if target == src:
+                    yield src_msg
+                    return
+                yield self.last_msg
+
+            async def send_message(self, target, text):
+                self.started.append((target, text))
+                mid = self.next_id
+                self.next_id += 1
+                if not self.verified:
+                    self.last_msg = types.Message(
+                        id=mid,
+                        chat=types.Chat(id=old_bot_chat, type=enums.ChatType.BOT),
+                        text="Verify token to continue",
+                        outgoing=False,
+                    )
+                else:
+                    self.last_msg = types.Message(
+                        id=mid,
+                        chat=types.Chat(id=old_bot_chat, type=enums.ChatType.BOT),
+                        photo=Obj(file_id="v-photo", file_unique_id="v-uniq"),
+                        outgoing=False,
+                    )
+
+            async def get_messages(self, chat, ids, replies=0):
+                if chat == src:
+                    return src_msg
+                return [self.last_msg]
+
+        class FakeBot:
+            def __init__(self):
+                self.db_store = {}
+                self.dest_posts = []
+
+            async def get_chat(self, c):
+                return Obj(id=c, type=enums.ChatType.CHANNEL, has_protected_content=False)
+
+            async def get_chat_member(self, c, u):
+                return Obj(
+                    status=enums.ChatMemberStatus.ADMINISTRATOR,
+                    privileges=Obj(can_post_messages=True),
+                    user=Obj(is_bot=True, id=u, username="examplebot"),
+                )
+
+            async def send_cached_media(self, c, file_id, **kwargs):
+                m = types.Message(
+                    id=44,
+                    chat=types.Chat(id=c, type=enums.ChatType.CHANNEL),
+                    photo=Obj(file_id="db-photo", file_unique_id="v-uniq"),
+                    caption=kwargs.get("caption", ""),
+                )
+                self.db_store[44] = m
+                return m
+
+            async def get_messages(self, c, ids, replies=0):
+                return [self.db_store[i] for i in ids]
+
+            async def send_message(self, c, text, **kwargs):
+                self.dest_posts.append((c, text))
+                return types.Message(
+                    id=88, chat=types.Chat(id=c, type=enums.ChatType.CHANNEL), text=text
+                )
+
+        app.command(self.store, self.cfg, f"/filebot add @ExampleBot {db}", 111)
+        app.command(self.store, self.cfg, "/filebot use @ExampleBot")
+        self.store.enqueue(["https://t.me/c/1234567890/5"], self.cfg)
+        user = FakeUser()
+        bot = FakeBot()
+        worker = Worker(bot, self.store, self.cfg, Obj(client=user))
+        real_loop = asyncio.get_running_loop()
+        ticks = {"n": 0}
+
+        def fast_time():
+            ticks["n"] += 15
+            return ticks["n"]
+
+        with (
+            patch("worker.asyncio.sleep", new=AsyncMock()),
+            patch.object(real_loop, "time", side_effect=fast_time),
+        ):
+            res1 = await worker.tick()
+        self.assertIn("Queued", res1)
+        self.assertIn("did not send media directly", res1)
+        self.assertTrue(self.store.get("paused"))
+        pr = self.store.get("paused_reason")
+        self.assertEqual(pr["kind"], "verification")
+        self.assertEqual(pr["checks"], 1)
+        self.assertFalse(pr["notified"])
+        self.assertGreater(pr["next_check_at"], 0)
+        self.assertEqual(self.store.job(1)["status"], "Queued")
+        self.assertIsNone(self.store.job(1).get("bot_source"))
+        self.assertEqual(bot.dest_posts, [])
+
+        # While paused, tick() does nothing.
+        self.assertIsNone(await worker.tick())
+
+        # Simulating automatic wake-up after user completes verification (no button click!).
+        user.verified = True
+        self.store.set("paused", False)
+        with patch("worker.asyncio.sleep", new=AsyncMock()):
+            res2 = await worker.tick()
+        self.assertIn("Published", res2)
+        self.assertIsNone(self.store.get("paused_reason"))
+        self.assertEqual(len(bot.dest_posts), 1)
+        self.assertEqual(len(user.started), 2)
+
+    async def test_batch_stats_retry_failed_and_watch_command(self):
+        from mapping import Invalid
+
+        self.assertEqual(app.BUILD_VERSION, "v2.13")
+        cmds = {c.command for c in app.bot_commands_menu()}
+        self.assertIn("watch", cmds)
+        self.assertTrue(app._is_transient_failure("FloodWait (30s)"))
+        self.assertTrue(app._is_transient_failure("TimeoutError"))
+        self.assertFalse(app._is_transient_failure("source or message not authorized"))
+
+        app.command(self.store, self.cfg, "/filebot add @ExampleBot -1001234567892", 111)
+        app.command(self.store, self.cfg, "/filebot use @ExampleBot")
+        self.store.enqueue(
+            [
+                "https://t.me/c/1234567890/1",
+                "https://t.me/c/1234567890/2",
+                "https://t.me/c/1234567890/3",
+                "https://t.me/c/1234567890/4",
+            ],
+            self.cfg,
+        )
+        j1, j2, j3, j4 = (self.store.job(i) for i in (1, 2, 3, 4))
+        batch_id = j1["batch_id"]
+        self.store.save(j1, "Published")
+        self.store.save(j2, "Failed", "timeout")
+        self.store.save(j3, "Cancelled", "skipped album item")
+        self.store.save(j4, "Queued")
+
+        stats = self.store.batch_stats(batch_id)
+        self.assertEqual(stats["total"], 4)
+        self.assertEqual(stats["published"], 1)
+        self.assertEqual(stats["failed"], 1)
+        self.assertEqual(stats["skipped"], 1)
+        self.assertEqual(stats["active"], 1)
+        self.assertEqual(stats["done"], 3)
+        self.assertEqual(stats["failed_ids"], [2])
+
+        card = app.batch_progress_text(stats)
+        self.assertIn("3/4 (75%)", card)
+        self.assertIn("Failed IDs: #2", card)
+        retrying_card = app.batch_progress_text(stats, auto_retrying=1)
+        self.assertIn("Auto-retrying 1 failed job(s)...", retrying_card)
+        waiting_card = app.batch_progress_text(stats, paused=True)
+        self.assertIn("Waiting for verification (auto-checking)...", waiting_card)
+
+        self.assertFalse(hasattr(app, "verification_pause_keyboard"))
+        self.assertFalse(hasattr(app, "batch_card_keyboard"))
+
+        self.assertEqual(
+            app.command(self.store, self.cfg, "/queue retryfailed"),
+            "Re-queued 1 failed job(s).",
+        )
+        self.assertEqual(self.store.job(2)["status"], "Queued")
+        with self.assertRaisesRegex(Invalid, "no failed jobs"):
+            app.command(self.store, self.cfg, "/queue retryfailed")
+
+        # /watch command lifecycle and status lines
+        self.assertIn("Watch: OFF", app.command(self.store, self.cfg, "/watch"))
+        self.assertIn("Watch: ON", app.command(self.store, self.cfg, "/watch on"))
+        self.assertTrue(self.store.get("watch_enabled"))
+        self.assertIn("Watch: ON", app.command(self.store, self.cfg, "/settings"))
+        self.assertIn("Watch: ON", app.command(self.store, self.cfg, "/watch status"))
+        self.assertEqual(app.command(self.store, self.cfg, "/watch off"), "Watch: OFF")
+        self.assertFalse(self.store.get("watch_enabled"))
+        with self.assertRaises(Invalid):
+            app.command(self.store, self.cfg, "/watch maybe")

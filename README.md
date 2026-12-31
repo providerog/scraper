@@ -11,6 +11,9 @@ Standalone Telegram controller for an owner, authorized admins, and one or more 
 - **Inline-only small-caps UI + `/commands`:** All controls use inline buttons (no persistent bottom reply keyboard; any older cached reply keyboard is automatically removed on restart). `/start` opens the inline menu (`▸ sᴇᴛᴛɪɴɢs`, `▸ ǫᴜᴇᴜᴇ`, `▸ ᴘʀᴇᴠɪᴇᴡ`, `▸ ғɪʟᴇʙᴏᴛs`, plus owner-only `◈ ᴀᴅᴍɪɴs`, `◈ ʟᴏɢɪɴ`, `↻ ᴜᴘᴅᴀᴛᴇ`), and Telegram's `/` command autocomplete menu is registered automatically on startup.
 - **QR & phone login:** `/login` (phone/code/2FA, deletes credential messages before processing) and `/login qr` (auto-refreshing QR login with DC migration). Session strings are encrypted at rest with a key derived from `API_HASH`.
 - **Verified media transfer:** Reuses cached media when Telegram allows it; otherwise downloads via the user session, uploads through the bot to the unprotected Corning database channel, and verifies SHA-256 digests before generating links and before publishing.
+- **Verification wait & auto-resume (no bypass, no button):** If an external bot `?start=` link requires token, ad, or force-join verification (does not send media directly), the queue holds that job in **Queued** (never bypassed or lost), sends **one** alert, and automatically re-checks on a gentle 45–120s backoff. As soon as you finish verification in your Telegram account, the bot picks up the media and continues the batch on its own.
+- **Live batch progress card & auto-retry:** Multi-post `/batch` runs edit one button-free live progress message (`[████████░░] done/total`, Published/Failed/Skipped/Uncertain counts) and automatically retry transient failures (up to 2 passes) without manual clicks. `/queue retryfailed` remains available as an optional command.
+- **Auto-monitor mode (ON by default):** Gently polls configured source channels every 45 seconds using the logged-in user session (skipping old history on first sync and deduplicating albums) and automatically queues new posts as they arrive. Toggle anytime with `/watch on|off|status`.
 - **Crash recovery & upload recovery:** Resumes queued jobs after restarts; interrupted uploads/publishes are marked **Uncertain**. Visible database uploads can be recovered with `/queue resolve JOB_ID upload DB_MESSAGE_ID [...]`.
 - **Self-update from Telegram:** Owner can run `/update` (checks origin `providerog/scraper`, branch `main`, clean tracked state, fast-forward fetch, rebuilds images, waits for healthchecks).
 
@@ -43,7 +46,8 @@ Keep `.env` and `data/` out of Git.
 
 ### Owner & Authorized Admins
 - `/start` — help summary and inline menu
-- `/settings` — current routes, destination, mode, caption mode, position, filebots, admin count
+- `/settings` — current routes, destination, mode, caption mode, position, watermark, watch status, filebots, admin count
+- `/watch on|off|status` — auto-monitor configured source channels every 45s (new posts only; requires `/login`)
 - `/mode auto|preview` — `auto` (default) publishes straight to destination; `preview` waits for `/confirm ID`
 - `/caption replace|link|keep` — `replace` (default) uploads media-only to DB and sends text-only caption with old links replaced to destination; `link` sends media + link only; `keep` sends media + original caption + link
 - `/destination set -100CHANNEL_ID` — set destination channel (bot must be admin with post rights)
@@ -54,7 +58,7 @@ Keep `.env` and `data/` out of Git.
 - `/watermark @FreeDish1` | `/watermark pos bottom-right` | `/watermark on|off` — promotional pill watermark on DB photos only (videos/docs untouched; uses Pillow, zero `ffmpeg` overhead)
 - `https://t.me/c/1234567890/42` — submit 1–50 post links (auto-publishes with no confirmation prompt)
 - `/batch <first_link> <last_link>` — queue an inclusive range of up to 500 posts from the same channel (works on one line or across lines)
-- `/queue` | `/queue done` | `/queue pause` | `/queue resume` | `/queue cancel` | `/queue discard`
+- `/queue` | `/queue done` | `/queue pause` | `/queue resume` | `/queue retryfailed` | `/queue cancel` | `/queue discard`
 - `/queue resolve ID` | `/queue resolve ID retry` | `/queue resolve ID cancel` | `/queue resolve ID upload DB_MESSAGE_ID [...]`
 
 ### Owner Only

@@ -1,5 +1,6 @@
 import asyncio
 import tempfile
+import time
 import traceback
 from pathlib import Path
 
@@ -37,6 +38,10 @@ def _has_supported_media(m):
 
 
 class _SkipAlbum(Exception):
+    pass
+
+
+class _VerificationRequired(Invalid):
     pass
 
 
@@ -185,10 +190,10 @@ class Worker:
             elif found and last_found_at is not None and (loop.time() - last_found_at) >= settle:
                 break
 
-        require(
-            found,
-            f"@{bot_username} did not send media directly (may require join or verification)",
-        )
+        if not found:
+            raise _VerificationRequired(
+                f"@{bot_username} did not send media directly (may require join or verification)"
+            )
         media_items = [found[mid] for mid in sorted(found)]
         require(
             len(media_items) <= 100,
@@ -218,6 +223,7 @@ class Worker:
             return media_items, media_chat
 
         last_err = None
+        last_verify_err = None
         for bot_name, payload in bot_links:
             try:
                 media_items = await self.fetch_from_bot(bot_name, payload)
@@ -231,9 +237,12 @@ class Worker:
                     "has_preview": bool(has_preview),
                 }
                 return media_items, media_chat
+            except _VerificationRequired as exc:
+                last_verify_err = exc
+                last_err = exc
             except Invalid as exc:
                 last_err = exc
-        raise last_err or Invalid("No bot link returned media directly")
+        raise last_verify_err or last_err or Invalid("No bot link returned media directly")
 
     async def _publish_ready_post(self, j, chat, caption_items, *, link_only=True):
         allow_protected = self.source_client() is not self.tg
@@ -752,9 +761,42 @@ class Worker:
         for attempt in range(4):
             try:
                 await self.step(j)
+                prev_reason = self.store.get("paused_reason")
+                if isinstance(prev_reason, dict) and prev_reason.get("job_id") == j["id"]:
+                    self.store.set("paused_reason", None)
                 break
             except _SkipAlbum as exc:
+                prev_reason = self.store.get("paused_reason")
+                if isinstance(prev_reason, dict) and prev_reason.get("job_id") == j["id"]:
+                    self.store.set("paused_reason", None)
                 self.store.save(j, "Cancelled", str(exc))
+                break
+            except _VerificationRequired as exc:
+                j.pop("bot_source", None)
+                reason = str(exc)
+                prev = self.store.get("paused_reason")
+                same_job = (
+                    isinstance(prev, dict)
+                    and prev.get("kind") == "verification"
+                    and prev.get("job_id") == j["id"]
+                )
+                checks = int(prev.get("checks", 0)) + 1 if same_job else 1
+                delay = min(120, 45 + (checks - 1) * 15)
+                self.store.set("paused", True)
+                self.store.set(
+                    "paused_reason",
+                    {
+                        "kind": "verification",
+                        "job_id": j["id"],
+                        "reason": reason,
+                        "src": j["src"],
+                        "mid": j["mid"],
+                        "checks": checks,
+                        "next_check_at": time.time() + delay,
+                        "notified": bool(prev.get("notified")) if same_job else False,
+                    },
+                )
+                self.store.save(j, "Queued", reason)
                 break
             except Exception as exc:  # noqa: BLE001 - keep queue alive and sanitize errors
                 if isinstance(exc, Invalid):

@@ -174,6 +174,52 @@ class Store:
             return f"Queued {len(result)} jobs ({result[0]}–{result[-1]})"
         return " ".join(result)
 
+    def batch_stats(self, batch_id):
+        rows = [
+            json.loads(r[0])
+            for r in self.sql.execute(
+                "SELECT data FROM jobs WHERE json_extract(data, '$.batch_id')=? ORDER BY id",
+                (batch_id,),
+            )
+        ]
+        published = sum(1 for j in rows if j["status"] == "Published")
+        failed_ids = [j["id"] for j in rows if j["status"] == "Failed"]
+        uncertain_ids = [j["id"] for j in rows if j["status"] == "Uncertain"]
+        skipped = sum(
+            1
+            for j in rows
+            if j["status"] == "Cancelled" and j.get("reason") == "skipped album item"
+        )
+        cancelled = sum(
+            1
+            for j in rows
+            if j["status"] == "Cancelled" and j.get("reason") != "skipped album item"
+        )
+        active = sum(1 for j in rows if j["status"] in ACTIVE)
+        return {
+            "batch_id": batch_id,
+            "total": len(rows),
+            "published": published,
+            "failed": len(failed_ids),
+            "skipped": skipped,
+            "cancelled": cancelled,
+            "uncertain": len(uncertain_ids),
+            "active": active,
+            "done": published + len(failed_ids) + skipped + cancelled + len(uncertain_ids),
+            "failed_ids": failed_ids,
+            "uncertain_ids": uncertain_ids,
+            "first_id": rows[0]["id"] if rows else 0,
+            "last_id": rows[-1]["id"] if rows else 0,
+        }
+
+    def retry_failed(self):
+        failed = self.find("Failed")
+        for j in failed:
+            j["approved"] = False
+            j.pop("bot_source", None)
+            self.save(j, "Queued")
+        return len(failed)
+
 
 def expand_batch_links(first_url, last_url, *, max_count=500):
     """Expand two private channel post links from the same channel into an inclusive range of URLs."""
