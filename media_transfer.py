@@ -85,6 +85,9 @@ def media_options(kind, item, message):
     return options
 
 
+_UNSET = object()
+
+
 async def upload(
     client,
     chat,
@@ -93,36 +96,52 @@ async def upload(
     *,
     allow_source_protected=False,
     media_only=False,
+    fields_override=None,
+    reply_markup_override=_UNSET,
 ):
     require(len(messages) == len(paths), "media count mismatch")
+    if fields_override is not None:
+        require(len(fields_override) == len(messages), "caption count mismatch")
     blank = {"caption": "", "caption_entities": []}
     if len(messages) == 1:
         message = messages[0]
         kind, item = media(message, allow_protected=allow_source_protected)
         method = getattr(client, "send_" + kind)
-        fields = dict(blank) if media_only else caption(message, "", "after")
-        if media_only:
+        if fields_override is not None:
+            fields = dict(fields_override[0])
+        elif media_only:
             from pyrogram import enums
-            fields["parse_mode"] = enums.ParseMode.DISABLED
+
+            fields = {**blank, "parse_mode": enums.ParseMode.DISABLED}
+        else:
+            fields = caption(message, "", "after")
         if kind == "document":
             fields["force_document"] = True
+        if reply_markup_override is not _UNSET:
+            markup = reply_markup_override
+        else:
+            markup = None if media_only else buttons(message)
         return [
             await method(
                 chat,
                 paths[0],
-                reply_markup=None if media_only else buttons(message),
+                reply_markup=markup,
                 **fields,
                 **media_options(kind, item, message),
             )
         ]
     parts = []
-    for message, path in zip(messages, paths, strict=True):
+    for index, (message, path) in enumerate(zip(messages, paths, strict=True)):
         kind, item = media(message, allow_protected=allow_source_protected)
         require(kind in ALBUM, "unsupported album")
-        fields = dict(blank) if media_only else caption(message, "", "after")
-        if media_only:
+        if fields_override is not None:
+            fields = dict(fields_override[index])
+        elif media_only:
             from pyrogram import enums
-            fields["parse_mode"] = enums.ParseMode.DISABLED
+
+            fields = {**blank, "parse_mode": enums.ParseMode.DISABLED}
+        else:
+            fields = caption(message, "", "after")
         parts.append(
             ALBUM[kind](
                 path,

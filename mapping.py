@@ -151,10 +151,10 @@ import re
 
 
 URL_PATTERN = re.compile(
-    r"https?://[^\s<>]+|(?:www\.)?t\.me/[^\s<>]+", re.IGNORECASE
+    r"https?://[^\s<>]+|(?:www\.)?(?:t\.me|telegram\.me)/[^\s<>]+", re.IGNORECASE
 )
 BOT_START_PATTERN = re.compile(
-    r"https?://(?:t\.me|telegram\.me)/([a-zA-Z0-9_]{3,32})\?start=([A-Za-z0-9_-]{1,128})",
+    r"(?:https?://)?(?:t\.me|telegram\.me)/([a-zA-Z0-9_]{3,32})\?start=([A-Za-z0-9_-]{1,128})",
     re.IGNORECASE,
 )
 
@@ -183,26 +183,62 @@ def _is_bot_start_url(url):
     return bool(match and match.group(1).lower().endswith("bot"))
 
 
-def extract_bot_start_links(message):
-    """Return unique (bot_username_lower, payload) pairs from a message's text/caption and entities."""
+def extract_bot_start_links(messages, *, exclude_bot=None):
+    """Return unique (bot_username_lower, payload) pairs from text/caption, entities, and inline buttons."""
+    items = messages if isinstance(messages, (list, tuple)) else [messages]
+    excluded = (exclude_bot or "").strip().lstrip("@").lower()
     found = []
-    text = str(getattr(message, "caption", None) or getattr(message, "text", None) or "")
-    entities = getattr(message, "caption_entities", None) or getattr(message, "entities", None) or []
 
     def add_url(url):
         match = BOT_START_PATTERN.fullmatch(url.strip())
         if match and match.group(1).lower().endswith("bot"):
-            pair = (match.group(1).lower(), match.group(2))
+            bot_name = match.group(1).lower()
+            if excluded and bot_name == excluded:
+                return
+            pair = (bot_name, match.group(2))
             if pair not in found:
                 found.append(pair)
 
-    for match in BOT_START_PATTERN.finditer(text):
-        end = _trim_url_end(text, match.start(), match.end())
-        add_url(text[match.start() : end])
-    for e in entities:
-        if e.type == enums.MessageEntityType.TEXT_LINK and e.url:
-            add_url(e.url)
+    for message in items:
+        text = str(getattr(message, "caption", None) or getattr(message, "text", None) or "")
+        entities = getattr(message, "caption_entities", None) or getattr(message, "entities", None) or []
+        for match in BOT_START_PATTERN.finditer(text):
+            end = _trim_url_end(text, match.start(), match.end())
+            add_url(text[match.start() : end])
+        for e in entities:
+            if e.type == enums.MessageEntityType.TEXT_LINK and e.url:
+                add_url(e.url)
+        markup = getattr(message, "reply_markup", None)
+        if isinstance(markup, types.InlineKeyboardMarkup):
+            for row in markup.inline_keyboard:
+                for b in row:
+                    if getattr(b, "url", None):
+                        add_url(b.url)
     return found
+
+
+def replace_links_in_buttons(message, link):
+    """Copy inline URL buttons, replacing bot ?start= URLs with link. Returns (markup_or_None, replaced)."""
+    markup = getattr(message, "reply_markup", None)
+    if not isinstance(markup, types.InlineKeyboardMarkup):
+        return None, False
+    replaced = False
+    rows = []
+    for row in markup.inline_keyboard:
+        out_row = []
+        for b in row:
+            url = (b.url or "").strip() if getattr(b, "url", None) else ""
+            if url and url.startswith(("https://", "http://")):
+                if _is_bot_start_url(url):
+                    out_row.append(types.InlineKeyboardButton(b.text, url=link))
+                    replaced = True
+                else:
+                    out_row.append(types.InlineKeyboardButton(b.text, url=url))
+        if out_row:
+            rows.append(out_row)
+    if not rows:
+        return None, replaced
+    return types.InlineKeyboardMarkup(rows), replaced
 
 
 def text_post_fingerprint(message, chat):
@@ -225,7 +261,9 @@ def text_post_fingerprint(message, chat):
     return hashlib.sha256(json.dumps(data).encode()).hexdigest()
 
 
-def replace_links_in_caption(messages, link, position="after"):
+def replace_links_in_caption(
+    messages, link, position="after", *, max_len=4096, append_if_missing=True
+):
     """Return (text, entities) with old bot ?start= links (or all URLs if none) replaced by link."""
     index = next(
         (
@@ -308,7 +346,7 @@ def replace_links_in_caption(messages, link, position="after"):
             entities = updated
         replaced = True
 
-    if not replaced:
+    if not replaced and append_if_missing:
         if not text:
             text = link
         elif position == "before":
@@ -320,20 +358,79 @@ def replace_links_in_caption(messages, link, position="after"):
         else:
             text = text + "\n\n" + link
 
-    require(_utf16_len(text) <= 4096, "caption too long; original retained")
+    require(_utf16_len(text) <= max_len, "caption too long; original retained")
     return text, entities
 
 
+def ready_post_parts(messages, link, position="after", *, max_len=2048):
+    """Prepare (index, text, entities, markup) for a ready-made post with ?start= links replaced."""
+    index = next(
+        (
+            i
+            for i, m in enumerate(messages)
+            if (getattr(m, "caption", None) or getattr(m, "text", None))
+        ),
+        0,
+    )
+    markup, btn_replaced = replace_links_in_buttons(messages[index], link)
+    if not btn_replaced and len(messages) == 1:
+        markup, btn_replaced = replace_links_in_buttons(messages[0], link)
+    text, entities = replace_links_in_caption(
+        messages,
+        link,
+        position,
+        max_len=max_len,
+        append_if_missing=not btn_replaced,
+    )
+    return index, text, entities, markup
+
+
 async def send_text_post(client, chat, messages, link, position="after"):
-    """Send a text-only post to destination with old caption links replaced by link."""
-    text, entities = replace_links_in_caption(messages, link, position)
+    """Send a text-only post to destination with old caption/button links replaced by link."""
+    _, text, entities, markup = ready_post_parts(
+        messages, link, position, max_len=4096
+    )
     kwargs = {
         "parse_mode": enums.ParseMode.DISABLED,
         "disable_web_page_preview": True,
     }
     if entities:
         kwargs["entities"] = entities
+    if markup:
+        kwargs["reply_markup"] = markup
     return [await client.send_message(chat, text, **kwargs)]
+
+
+async def send_ready_post(
+    client, chat, messages, link, position="after", *, allow_source_protected=False
+):
+    """Send the source post's preview media with old ?start= links replaced by link."""
+    index, text, entities, markup = ready_post_parts(
+        messages, link, position, max_len=2048
+    )
+    parts = []
+    for i, m in enumerate(messages):
+        kind, item = media(m, allow_protected=allow_source_protected)
+        fields = {
+            "caption": text if i == index else "",
+            "caption_entities": entities if i == index else [],
+            "parse_mode": enums.ParseMode.DISABLED,
+        }
+        if len(messages) == 1:
+            return [
+                await client.send_cached_media(
+                    chat,
+                    item.file_id,
+                    reply_markup=markup,
+                    has_spoiler=bool(m.has_media_spoiler),
+                    **fields,
+                )
+            ]
+        require(kind in ALBUM, "unsupported album")
+        if kind in ("video", "photo"):
+            fields["has_spoiler"] = bool(m.has_media_spoiler)
+        parts.append(ALBUM[kind](item.file_id, **fields))
+    return await client.send_media_group(chat, parts)
 
 
 async def send(

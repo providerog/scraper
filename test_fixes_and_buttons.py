@@ -487,12 +487,12 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
 
             async def get_messages(self, c, i, replies=0):
                 if c == src:
-                    return self.msg(c, i, f"vid-{i}", "Movie Link: https://t.me/oldbot?start=OLD")
+                    return self.msg(c, i, f"vid-{i}", "Movie Link: https://t.me/oldchannel/123")
                 return [self.store[c, k] for k in i]
 
             async def get_media_group(self, c, i):
                 return [
-                    self.msg(c, 1, "vid-1", "Album: https://t.me/oldbot?start=OLD1"),
+                    self.msg(c, 1, "vid-1", "Album: https://t.me/oldchannel/124"),
                     self.msg(c, 2, "vid-2", ""),
                 ]
 
@@ -547,7 +547,7 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIsNone(db_sends[0][2]["reply_markup"])
                 self.assertEqual(len(tg.text_posts), 1)
                 self.assertEqual(tg.text_posts[0][0], dest)
-                self.assertNotIn("oldbot", tg.text_posts[0][1])
+                self.assertNotIn("oldchannel", tg.text_posts[0][1])
                 self.assertIn("https://t.me/examplebot?start=", tg.text_posts[0][1])
                 self.assertTrue(
                     tg.text_posts[0][1].startswith("Album: " if is_album else "Movie Link: ")
@@ -751,6 +751,268 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("did not send media directly", res)
             self.assertEqual(bot.db_uploads, [])
             self.assertEqual(bot.dest_posts, [])
+
+    async def test_media_post_with_bot_start_link_conversion(self):
+        from pyrogram import errors
+        from mapping import extract_bot_start_links
+        from worker import Worker
+
+        src, dest, db, old_bot_chat = -1001234567890, -1001234567891, -1001234567892, 999888
+        old_link = "https://t.me/HIPHUB_FAMP_BOT?start=Z2V0LTI1NzY1Njg2MzU0MDU2MjQ4LTI1NzY1Njg2MzU0MDU2MjQ4"
+        other_link = "https://t.me/OTHER_FILE_BOT?start=OTk5"
+
+        # Self-bot exclusion and inline button extraction.
+        self_msg = types.Message(
+            id=10,
+            chat=types.Chat(id=src, type=enums.ChatType.CHANNEL),
+            caption=f"Already ours: https://t.me/ExampleBot?start=ABC",
+        )
+        self.assertEqual(extract_bot_start_links(self_msg, exclude_bot="examplebot"), [])
+
+        btn_only_msg = types.Message(
+            id=1,
+            chat=types.Chat(id=src, type=enums.ChatType.CHANNEL),
+            photo=Obj(file_id="preview-photo", file_unique_id="preview-uniq"),
+            caption="🔥 Full video inside!",
+            reply_markup=types.InlineKeyboardMarkup(
+                [
+                    [types.InlineKeyboardButton("Watch Now", url=old_link)],
+                    [types.InlineKeyboardButton("Join Channel", url="https://t.me/mychannel")],
+                ]
+            ),
+        )
+        self.assertEqual(
+            extract_bot_start_links(btn_only_msg, exclude_bot="examplebot"),
+            [("hiphub_famp_bot", "Z2V0LTI1NzY1Njg2MzU0MDU2MjQ4LTI1NzY1Njg2MzU0MDU2MjQ4")],
+        )
+
+        # Bare t.me link (without https://) also detected.
+        bare_msg = types.Message(
+            id=12,
+            chat=types.Chat(id=src, type=enums.ChatType.CHANNEL),
+            caption="Watch: t.me/HIPHUB_FAMP_BOT?start=XYZ123",
+        )
+        self.assertEqual(
+            extract_bot_start_links(bare_msg, exclude_bot="examplebot"),
+            [("hiphub_famp_bot", "XYZ123")],
+        )
+
+        def make_src_msg(caption_text, markup=None):
+            return types.Message(
+                id=1,
+                chat=types.Chat(id=src, type=enums.ChatType.CHANNEL),
+                photo=Obj(file_id="preview-photo", file_unique_id="preview-uniq"),
+                caption=caption_text,
+                caption_entities=[
+                    types.MessageEntity(
+                        type=enums.MessageEntityType.BOLD, offset=0, length=4
+                    )
+                ],
+                reply_markup=markup,
+            )
+
+        bot_fetched_media = types.Message(
+            id=50,
+            chat=types.Chat(id=old_bot_chat, type=enums.ChatType.BOT),
+            video=Obj(
+                file_id="real-bot-vid",
+                file_unique_id="real-bot-vid-uniq",
+                duration=90,
+                width=1280,
+                height=720,
+            ),
+            caption="Auto delete in 10 min",
+            outgoing=False,
+        )
+
+        class FakeUser:
+            is_connected = True
+            is_initialized = True
+
+            def __init__(self, src_post):
+                self.src_post = src_post
+                self.started = []
+                self.downloads = []
+
+            async def get_chat(self, channel):
+                return Obj(id=channel, type=enums.ChatType.CHANNEL, has_protected_content=False)
+
+            async def get_chat_member(self, channel, who):
+                return Obj(status=enums.ChatMemberStatus.MEMBER)
+
+            async def get_chat_history(self, target, limit=1):
+                if target == src:
+                    yield self.src_post
+                    return
+                if not self.started:
+                    yield Obj(id=10, outgoing=False)
+                    return
+                yield bot_fetched_media
+
+            async def send_message(self, target, text):
+                self.started.append((target, text))
+
+            async def get_messages(self, chat, ids, replies=0):
+                if chat == src:
+                    return self.src_post
+                return [bot_fetched_media]
+
+            async def download_media(self, msg, file_name):
+                self.downloads.append((msg.id, file_name))
+                Path(file_name).write_bytes(b"preview-bytes")
+                return file_name
+
+        class FakeBot:
+            def __init__(self, fail_dest_cached=False):
+                self.fail_dest_cached = fail_dest_cached
+                self.db_store = {}
+                self.db_uploads = []
+                self.dest_cached = []
+                self.dest_uploaded = []
+                self.dest_text = []
+
+            async def get_chat(self, c):
+                return Obj(id=c, type=enums.ChatType.CHANNEL, has_protected_content=False)
+
+            async def get_chat_member(self, c, u):
+                return Obj(
+                    status=enums.ChatMemberStatus.ADMINISTRATOR,
+                    privileges=Obj(can_post_messages=True),
+                    user=Obj(is_bot=True, id=u, username="examplebot"),
+                )
+
+            async def send_cached_media(self, c, file_id, **kwargs):
+                if c == db:
+                    self.db_uploads.append((c, file_id, kwargs))
+                    m = types.Message(
+                        id=77,
+                        chat=types.Chat(id=c, type=enums.ChatType.CHANNEL),
+                        video=Obj(
+                            file_id="db-real-vid",
+                            file_unique_id="real-bot-vid-uniq",
+                            duration=90,
+                            width=1280,
+                            height=720,
+                        ),
+                        caption=kwargs.get("caption", ""),
+                    )
+                    self.db_store[77] = m
+                    return m
+                if self.fail_dest_cached:
+                    raise errors.BadRequest("file reference expired")
+                self.dest_cached.append((c, file_id, kwargs))
+                return types.Message(
+                    id=88,
+                    chat=types.Chat(id=c, type=enums.ChatType.CHANNEL),
+                    photo=Obj(file_id="dest-photo", file_unique_id="preview-uniq"),
+                    caption=kwargs.get("caption", ""),
+                )
+
+            async def send_photo(self, c, path, **kwargs):
+                self.dest_uploaded.append((c, path, kwargs))
+                return types.Message(
+                    id=89,
+                    chat=types.Chat(id=c, type=enums.ChatType.CHANNEL),
+                    photo=Obj(file_id="dest-reup-photo", file_unique_id="dest-new-uniq"),
+                    caption=kwargs.get("caption", ""),
+                )
+
+            async def get_messages(self, c, ids, replies=0):
+                return [self.db_store[i] for i in ids]
+
+            async def send_message(self, c, text, **kwargs):
+                self.dest_text.append((c, text, kwargs))
+                return types.Message(
+                    id=90,
+                    chat=types.Chat(id=c, type=enums.ChatType.CHANNEL),
+                    text=text,
+                )
+
+        # 1. Media preview post with old ?start= link in caption AND button:
+        #    DB gets ONLY the bot's returned video (no junk caption), DEST gets the ready-made preview photo post.
+        markup = types.InlineKeyboardMarkup(
+            [
+                [types.InlineKeyboardButton("Watch Now", url=old_link)],
+                [types.InlineKeyboardButton("Join Channel", url="https://t.me/mychannel")],
+            ]
+        )
+        src_post = make_src_msg(
+            f"Movie Title\n{old_link}\nJoin: https://t.me/mychannel",
+            markup=markup,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(str(Path(tmp) / "queue.sqlite"))
+            self.addCleanup(store.sql.close)
+            with patch.dict(os.environ, self.env, clear=True):
+                cfg = app.settings()
+            app.command(store, cfg, f"/filebot add @ExampleBot {db}", 111)
+            app.command(store, cfg, "/filebot use @ExampleBot")
+            user = FakeUser(src_post)
+            bot = FakeBot(fail_dest_cached=False)
+            worker = Worker(bot, store, cfg, Obj(client=user))
+            store.enqueue(["https://t.me/c/1234567890/1"], cfg)
+            with patch("worker.asyncio.sleep", new=AsyncMock()):
+                res = await worker.tick()
+            self.assertIn("Published", res)
+            self.assertEqual(
+                user.started,
+                [("hiphub_famp_bot", "/start Z2V0LTI1NzY1Njg2MzU0MDU2MjQ4LTI1NzY1Njg2MzU0MDU2MjQ4")],
+            )
+            self.assertEqual(len(bot.db_uploads), 1)
+            self.assertEqual(bot.db_uploads[0][1], "real-bot-vid")
+            self.assertEqual(bot.db_uploads[0][2]["caption"], "")
+            self.assertEqual(len(bot.dest_text), 0)
+            self.assertEqual(len(bot.dest_cached), 1)
+            dest_file_id, dest_kwargs = bot.dest_cached[0][1], bot.dest_cached[0][2]
+            self.assertEqual(dest_file_id, "preview-photo")
+            self.assertNotIn("HIPHUB_FAMP_BOT", dest_kwargs["caption"])
+            self.assertIn("https://t.me/examplebot?start=", dest_kwargs["caption"])
+            self.assertIn("https://t.me/mychannel", dest_kwargs["caption"])
+            btns = dest_kwargs["reply_markup"].inline_keyboard
+            self.assertTrue(btns[0][0].url.startswith("https://t.me/examplebot?start="))
+            self.assertEqual(btns[1][0].url, "https://t.me/mychannel")
+
+        # 2. Protected/uncached preview photo fallback + button-only ?start= link (caption stays clean).
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(str(Path(tmp) / "queue.sqlite"))
+            self.addCleanup(store.sql.close)
+            with patch.dict(os.environ, self.env, clear=True):
+                cfg = app.settings()
+            app.command(store, cfg, f"/filebot add @ExampleBot {db}", 111)
+            app.command(store, cfg, "/filebot use @ExampleBot")
+            user = FakeUser(btn_only_msg)
+            bot = FakeBot(fail_dest_cached=True)
+            worker = Worker(bot, store, cfg, Obj(client=user))
+            store.enqueue(["https://t.me/c/1234567890/1"], cfg)
+            with patch("worker.asyncio.sleep", new=AsyncMock()):
+                res = await worker.tick()
+            self.assertIn("Published", res)
+            self.assertEqual(len(bot.db_uploads), 1)
+            self.assertEqual(bot.db_uploads[0][1], "real-bot-vid")
+            self.assertEqual(len(bot.dest_uploaded), 1)
+            up_kwargs = bot.dest_uploaded[0][2]
+            self.assertEqual(up_kwargs["caption"], "🔥 Full video inside!")
+            btns = up_kwargs["reply_markup"].inline_keyboard
+            self.assertTrue(btns[0][0].url.startswith("https://t.me/examplebot?start="))
+            self.assertEqual(btns[1][0].url, "https://t.me/mychannel")
+
+        # 3. Multiple distinct old bot ?start= links fail closed cleanly.
+        multi_post = make_src_msg(f"{old_link}\n{other_link}")
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(str(Path(tmp) / "queue.sqlite"))
+            self.addCleanup(store.sql.close)
+            with patch.dict(os.environ, self.env, clear=True):
+                cfg = app.settings()
+            app.command(store, cfg, f"/filebot add @ExampleBot {db}", 111)
+            app.command(store, cfg, "/filebot use @ExampleBot")
+            user = FakeUser(multi_post)
+            bot = FakeBot()
+            worker = Worker(bot, store, cfg, Obj(client=user))
+            store.enqueue(["https://t.me/c/1234567890/1"], cfg)
+            res = await worker.tick()
+            self.assertIn("multiple different bot links", res)
+            self.assertEqual(bot.db_uploads, [])
+            self.assertEqual(bot.dest_cached, [])
 
     def test_source_ids_from_links_and_startup_message(self):
         self.assertEqual(

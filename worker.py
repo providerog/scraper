@@ -12,8 +12,10 @@ from mapping import (
     fingerprint,
     identity,
     link_for,
+    ready_post_parts,
     require,
     send,
+    send_ready_post,
     send_text_post,
     text_post_fingerprint,
 )
@@ -154,6 +156,80 @@ class Worker:
         )
         return media_items
 
+    async def _resolve_bot_media(self, j, bot_links, *, has_preview):
+        require(
+            self.source_client() is not self.tg,
+            "Bot link conversion requires a connected user account; use /login",
+        )
+        require(
+            len(bot_links) == 1,
+            "Post contains multiple different bot links; only 1 bot link per post is supported",
+        )
+        bot_name, payload = bot_links[0]
+        source = self.source_client()
+        saved = j.get("bot_source")
+        if saved and saved.get("bot") == bot_name and saved.get("payload") == payload:
+            raw_msgs = await source.get_messages(saved["chat"], saved["mids"], replies=0)
+            media_items = raw_msgs if isinstance(raw_msgs, list) else [raw_msgs]
+            media_chat = saved["chat"]
+            identity(media_items, media_chat, allow_protected=True)
+        else:
+            media_items = await self.fetch_from_bot(bot_name, payload)
+            media_chat = media_items[0].chat.id
+            identity(media_items, media_chat, allow_protected=True)
+        j["bot_source"] = {
+            "bot": bot_name,
+            "payload": payload,
+            "chat": media_chat,
+            "mids": [m.id for m in media_items],
+            "has_preview": bool(has_preview),
+        }
+        return media_items, media_chat
+
+    async def _publish_ready_post(self, j, chat, caption_items):
+        allow_protected = self.source_client() is not self.tg
+        try:
+            return await send_ready_post(
+                self.tg,
+                chat,
+                caption_items,
+                j["link"],
+                j["position"],
+                allow_source_protected=allow_protected,
+            )
+        except errors.BadRequest:
+            if not allow_protected:
+                raise
+            prefix = temp_prefix(getattr(self.user_session, "directory", None))
+            with tempfile.TemporaryDirectory(prefix=prefix + "transfer-") as directory:
+                paths, _ = await download(
+                    self.source_client(),
+                    caption_items,
+                    directory,
+                    "preview",
+                    allow_protected=True,
+                )
+                index, text, entities, markup = ready_post_parts(
+                    caption_items, j["link"], j["position"], max_len=2048
+                )
+                fields_override = [
+                    {
+                        "caption": text if i == index else "",
+                        "caption_entities": entities if i == index else [],
+                        "parse_mode": enums.ParseMode.DISABLED,
+                    }
+                    for i in range(len(caption_items))
+                ]
+                return await upload(
+                    self.tg,
+                    chat,
+                    caption_items,
+                    paths,
+                    allow_source_protected=True,
+                    fields_override=fields_override,
+                    reply_markup_override=markup,
+                )
+
     async def source(self, j):
         source = self.source_client()
         try:
@@ -174,32 +250,14 @@ class Worker:
 
         # Text-only source post carrying an old bot ?start= fileshare link.
         if not _has_supported_media(first):
-            bot_links = extract_bot_start_links(first)
+            bot_links = extract_bot_start_links(first, exclude_bot=j["bot"])
             if not bot_links:
                 identity([first], j["src"], allow_protected=allow_protected)
             digest = text_post_fingerprint(first, j["src"])
             require(j.get("digest", digest) == digest, "source changed")
-            require(
-                allow_protected,
-                "Bot link conversion requires a connected user account; use /login",
+            media_items, media_chat = await self._resolve_bot_media(
+                j, bot_links, has_preview=False
             )
-            bot_name, payload = bot_links[0]
-            saved = j.get("bot_source")
-            if saved and saved.get("bot") == bot_name and saved.get("payload") == payload:
-                raw_msgs = await source.get_messages(saved["chat"], saved["mids"], replies=0)
-                media_items = raw_msgs if isinstance(raw_msgs, list) else [raw_msgs]
-                media_chat = saved["chat"]
-                identity(media_items, media_chat, allow_protected=True)
-            else:
-                media_items = await self.fetch_from_bot(bot_name, payload)
-                media_chat = media_items[0].chat.id
-                identity(media_items, media_chat, allow_protected=True)
-                j["bot_source"] = {
-                    "bot": bot_name,
-                    "payload": payload,
-                    "chat": media_chat,
-                    "mids": [m.id for m in media_items],
-                }
             j.update(members=[first.id], digest=digest)
             return media_items, [first], media_chat
 
@@ -241,6 +299,17 @@ class Worker:
                     and (other["id"] < j["id"] or other.get("digest"))
                 ):
                     raise Invalid(f"duplicate album #{other['id']}")
+
+        # Media post carrying an old bot ?start= link: fetch real media from old bot, keep source as preview.
+        bot_links = extract_bot_start_links(items, exclude_bot=j["bot"])
+        if bot_links:
+            media_items, media_chat = await self._resolve_bot_media(
+                j, bot_links, has_preview=True
+            )
+            j.update(members=members, digest=digest)
+            return media_items, items, media_chat
+
+        j.pop("bot_source", None)
         j.update(members=members, digest=digest)
         return items, items, j["src"]
 
@@ -253,6 +322,7 @@ class Worker:
         *,
         link_only=False,
         text_only=False,
+        ready_post=False,
         media_only=False,
         caption_items=None,
         media_chat=None,
@@ -260,7 +330,11 @@ class Worker:
         field, chat = ("published", j["dest"]) if publish else ("uploads", j["db"])
         self.store.save(j, "Publishing" if publish else "Uploading")
         try:
-            if publish and text_only:
+            if publish and ready_post:
+                sent = await self._publish_ready_post(
+                    j, chat, caption_items or items
+                )
+            elif publish and text_only:
                 sent = await send_text_post(
                     self.tg, chat, caption_items or items, j["link"], j["position"]
                 )
@@ -279,7 +353,19 @@ class Worker:
         except (Invalid, errors.FloodWait, errors.BadRequest, errors.Forbidden):
             self.store.save(j, "Processing", "send rejected")
             raise
-        if publish and text_only:
+        if publish and ready_post:
+            preview_items = caption_items or items
+            actual_kinds = [x[0] for x in identity(sent, chat)]
+            expected_kinds = [
+                x[0]
+                for x in identity(
+                    preview_items,
+                    j["src"],
+                    allow_protected=self.source_client() is not self.tg,
+                )
+            ]
+            require(actual_kinds == expected_kinds, "invalid published preview post")
+        elif publish and text_only:
             require(
                 len(sent) == 1
                 and sent[0]
@@ -357,17 +443,27 @@ class Worker:
         )
         is_replace = caption_mode == "replace"
         link_only = caption_mode == "link"
+        bot_source = j.get("bot_source")
+        is_bot_conversion = bool(bot_source)
+        has_preview = bool(bot_source and bot_source.get("has_preview"))
+        upload_media_only = is_replace or is_bot_conversion
+        publish_ready_post = is_bot_conversion and has_preview
+        publish_text_only = (is_bot_conversion and not has_preview) or (
+            not is_bot_conversion and is_replace
+        )
         if not j["uploads"]:
             require(not j["link"] and not j.get("approved"))
             j.pop("transfer_hashes", None)
             j.pop("uploaded_identity", None)
             try:
-                await self.write(j, items, media_only=is_replace, media_chat=media_chat)
+                await self.write(
+                    j, items, media_only=upload_media_only, media_chat=media_chat
+                )
             except errors.BadRequest:
                 if self.source_client() is self.tg:
                     raise
                 await self.upload_from_user(
-                    j, items, media_only=is_replace, media_chat=media_chat
+                    j, items, media_only=upload_media_only, media_chat=media_chat
                 )
         self.store.receipt(j)
         ids = j["uploads"]
@@ -404,13 +500,16 @@ class Worker:
                 True,
                 media_messages=stored,
                 link_only=link_only,
-                text_only=is_replace,
+                text_only=publish_text_only,
+                ready_post=publish_ready_post,
                 caption_items=caption_items,
                 media_chat=media_chat,
             )
             return
         self.store.save(j, "Processing")
-        if is_replace:
+        if publish_ready_post:
+            await self._publish_ready_post(j, self.cfg.owner, caption_items)
+        elif publish_text_only:
             await send_text_post(
                 self.tg, self.cfg.owner, caption_items, url, j["position"]
             )
@@ -453,7 +552,7 @@ class Worker:
         source_captions = [str(m.caption or "") for m in items]
         valid_captions = (
             db_captions in ([""] * len(items), source_captions)
-            if caption_mode == "replace"
+            if (caption_mode == "replace" or j.get("bot_source"))
             else db_captions == source_captions
         )
         require(valid_captions, "DB captions differ from the source")
