@@ -6,16 +6,23 @@ from pathlib import Path
 from pyrogram import enums, errors
 
 from mapping import (
+    ALBUM,
     Invalid,
+    extract_bot_start_links,
     fingerprint,
     identity,
     link_for,
     require,
     send,
     send_text_post,
+    text_post_fingerprint,
 )
 from media_transfer import download, temp_prefix, upload, verify_hashes
 from source_reader import SourceReader
+
+
+def _has_supported_media(m):
+    return bool(m and not m.empty and any(getattr(m, k, None) for k in (*ALBUM, "animation")))
 
 
 class Worker:
@@ -94,6 +101,59 @@ class Worker:
             "Corning identity mismatch",
         )
 
+    async def fetch_from_bot(self, bot_username, payload, *, timeout=20, settle=2.5):
+        """Send /start <payload> to an old file-sharing bot via user session and collect returned media."""
+        source = self.source_client()
+        require(
+            source is not self.tg,
+            "Bot link conversion requires a connected user account; use /login",
+        )
+        last_id = 0
+        try:
+            async for m in source.get_chat_history(bot_username, limit=1):
+                last_id = m.id
+                break
+            await source.send_message(bot_username, f"/start {payload}")
+        except (
+            errors.AuthKeyUnregistered,
+            errors.SessionRevoked,
+            errors.SessionExpired,
+        ) as exc:
+            raise Invalid("User session expired; use /logout then /login") from exc
+        except (errors.FloodWait, errors.InternalServerError):
+            raise
+        except errors.RPCError as exc:
+            raise Invalid(f"Cannot send /start to @{bot_username}") from exc
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        last_found_at = None
+        found = {}
+        while loop.time() < deadline:
+            await asyncio.sleep(1.5)
+            new_this_poll = False
+            async for m in source.get_chat_history(bot_username, limit=30):
+                if m.id <= last_id:
+                    break
+                if not m.outgoing and _has_supported_media(m) and m.id not in found:
+                    found[m.id] = m
+                    new_this_poll = True
+            if new_this_poll:
+                last_found_at = loop.time()
+            elif found and last_found_at is not None and (loop.time() - last_found_at) >= settle:
+                break
+
+        require(
+            found,
+            f"@{bot_username} did not send media directly (may require join or verification)",
+        )
+        media_items = [found[mid] for mid in sorted(found)]
+        require(
+            len(media_items) <= 10,
+            f"@{bot_username} sent {len(media_items)} files; max 10 supported per link",
+        )
+        return media_items
+
     async def source(self, j):
         source = self.source_client()
         try:
@@ -109,8 +169,41 @@ class Worker:
         except errors.RPCError as exc:
             raise Invalid("Logged-in account cannot read the source post") from exc
         allow_protected = source is not self.tg
-        identity([first], j["src"], allow_protected=allow_protected)
+        require(first and not first.empty and first.chat and first.chat.id == j["src"])
         require(first.id == j["mid"])
+
+        # Text-only source post carrying an old bot ?start= fileshare link.
+        if not _has_supported_media(first):
+            bot_links = extract_bot_start_links(first)
+            if not bot_links:
+                identity([first], j["src"], allow_protected=allow_protected)
+            digest = text_post_fingerprint(first, j["src"])
+            require(j.get("digest", digest) == digest, "source changed")
+            require(
+                allow_protected,
+                "Bot link conversion requires a connected user account; use /login",
+            )
+            bot_name, payload = bot_links[0]
+            saved = j.get("bot_source")
+            if saved and saved.get("bot") == bot_name and saved.get("payload") == payload:
+                raw_msgs = await source.get_messages(saved["chat"], saved["mids"], replies=0)
+                media_items = raw_msgs if isinstance(raw_msgs, list) else [raw_msgs]
+                media_chat = saved["chat"]
+                identity(media_items, media_chat, allow_protected=True)
+            else:
+                media_items = await self.fetch_from_bot(bot_name, payload)
+                media_chat = media_items[0].chat.id
+                identity(media_items, media_chat, allow_protected=True)
+                j["bot_source"] = {
+                    "bot": bot_name,
+                    "payload": payload,
+                    "chat": media_chat,
+                    "mids": [m.id for m in media_items],
+                }
+            j.update(members=[first.id], digest=digest)
+            return media_items, [first], media_chat
+
+        identity([first], j["src"], allow_protected=allow_protected)
         items = [first]
         if first.media_group_id:
             try:
@@ -149,7 +242,7 @@ class Worker:
                 ):
                     raise Invalid(f"duplicate album #{other['id']}")
         j.update(members=members, digest=digest)
-        return items
+        return items, items, j["src"]
 
     async def write(
         self,
@@ -161,13 +254,15 @@ class Worker:
         link_only=False,
         text_only=False,
         media_only=False,
+        caption_items=None,
+        media_chat=None,
     ):
         field, chat = ("published", j["dest"]) if publish else ("uploads", j["db"])
         self.store.save(j, "Publishing" if publish else "Uploading")
         try:
             if publish and text_only:
                 sent = await send_text_post(
-                    self.tg, chat, items, j["link"], j["position"]
+                    self.tg, chat, caption_items or items, j["link"], j["position"]
                 )
             else:
                 sent = await send(
@@ -198,7 +293,9 @@ class Worker:
                 identity(media_messages, j["db"])
                 if media_messages is not None
                 else identity(
-                    items, j["src"], allow_protected=self.source_client() is not self.tg
+                    items,
+                    j["src"] if media_chat is None else media_chat,
+                    allow_protected=self.source_client() is not self.tg,
                 )
             )
             require(identity(sent, chat) == expected)
@@ -209,7 +306,7 @@ class Worker:
             j, "Published" if publish else "Processing", uploaded=not publish
         )
 
-    async def upload_from_user(self, j, items, *, media_only=False):
+    async def upload_from_user(self, j, items, *, media_only=False, media_chat=None):
         require(self.source_client() is not self.tg, "User account is not connected")
         prefix = temp_prefix(getattr(self.user_session, "directory", None))
         with tempfile.TemporaryDirectory(prefix=prefix + "transfer-") as directory:
@@ -236,7 +333,12 @@ class Worker:
                 len(uploaded_identity) == len(items)
                 and [item[0] for item in uploaded_identity]
                 == [
-                    item[0] for item in identity(items, j["src"], allow_protected=True)
+                    item[0]
+                    for item in identity(
+                        items,
+                        j["src"] if media_chat is None else media_chat,
+                        allow_protected=True,
+                    )
                 ],
                 "uploaded media type mismatch",
             )
@@ -248,7 +350,7 @@ class Worker:
 
     async def step(self, j):
         await self.check(j)
-        items = await self.source(j)
+        items, caption_items, media_chat = await self.source(j)
         mode = self.store.get("mode", getattr(self.cfg, "mode", "preview"))
         caption_mode = self.store.get(
             "caption_mode", getattr(self.cfg, "caption_mode", "keep")
@@ -260,11 +362,13 @@ class Worker:
             j.pop("transfer_hashes", None)
             j.pop("uploaded_identity", None)
             try:
-                await self.write(j, items, media_only=is_replace)
+                await self.write(j, items, media_only=is_replace, media_chat=media_chat)
             except errors.BadRequest:
                 if self.source_client() is self.tg:
                     raise
-                await self.upload_from_user(j, items, media_only=is_replace)
+                await self.upload_from_user(
+                    j, items, media_only=is_replace, media_chat=media_chat
+                )
         self.store.receipt(j)
         ids = j["uploads"]
         stored = await self.tg.get_messages(j["db"], ids, replies=0)
@@ -283,7 +387,9 @@ class Worker:
             require(
                 identity(stored, j["db"])
                 == identity(
-                    items, j["src"], allow_protected=self.source_client() is not self.tg
+                    items,
+                    media_chat,
+                    allow_protected=self.source_client() is not self.tg,
                 )
             )
         token, url = link_for(j["bot"], j["db"], ids)
@@ -299,11 +405,15 @@ class Worker:
                 media_messages=stored,
                 link_only=link_only,
                 text_only=is_replace,
+                caption_items=caption_items,
+                media_chat=media_chat,
             )
             return
         self.store.save(j, "Processing")
         if is_replace:
-            await send_text_post(self.tg, self.cfg.owner, items, url, j["position"])
+            await send_text_post(
+                self.tg, self.cfg.owner, caption_items, url, j["position"]
+            )
         else:
             await send(
                 self.tg,
@@ -326,7 +436,7 @@ class Worker:
         # Validate the exact Corning range before even fetching candidate messages.
         link_for(j["bot"], j["db"], ids)
         await self.check(j)
-        items = await self.source(j)
+        items, _, media_chat = await self.source(j)
         require(len(ids) == len(items), "DB message count must match the source post")
         stored = await self.tg.get_messages(j["db"], ids, replies=0)
         require([m.id for m in stored] == ids, "DB message IDs mismatch")
@@ -350,7 +460,9 @@ class Worker:
         self.store.check_recovery(
             j, ids, [int(m.date.timestamp()) if m.date else None for m in stored]
         )
-        expected = identity(items, j["src"], allow_protected=self.source_client() is not self.tg)
+        expected = identity(
+            items, media_chat, allow_protected=self.source_client() is not self.tg
+        )
         if j.get("transfer_hashes") is not None:
             require([x[0] for x in actual] == [x[0] for x in expected], "DB media type mismatch")
             await verify_hashes(

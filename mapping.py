@@ -153,6 +153,10 @@ import re
 URL_PATTERN = re.compile(
     r"https?://[^\s<>]+|(?:www\.)?t\.me/[^\s<>]+", re.IGNORECASE
 )
+BOT_START_PATTERN = re.compile(
+    r"https?://(?:t\.me|telegram\.me)/([a-zA-Z0-9_]{3,32})\?start=([A-Za-z0-9_-]{1,128})",
+    re.IGNORECASE,
+)
 
 
 def _utf16_len(text):
@@ -168,34 +172,111 @@ def _utf16_to_py_index(text, target_units):
     return len(text)
 
 
+def _trim_url_end(text, start, end):
+    while end > start and text[end - 1] in ".,;!?:)]}>":
+        end -= 1
+    return end
+
+
+def _is_bot_start_url(url):
+    match = BOT_START_PATTERN.fullmatch(url.strip())
+    return bool(match and match.group(1).lower().endswith("bot"))
+
+
+def extract_bot_start_links(message):
+    """Return unique (bot_username_lower, payload) pairs from a message's text/caption and entities."""
+    found = []
+    text = str(getattr(message, "caption", None) or getattr(message, "text", None) or "")
+    entities = getattr(message, "caption_entities", None) or getattr(message, "entities", None) or []
+
+    def add_url(url):
+        match = BOT_START_PATTERN.fullmatch(url.strip())
+        if match and match.group(1).lower().endswith("bot"):
+            pair = (match.group(1).lower(), match.group(2))
+            if pair not in found:
+                found.append(pair)
+
+    for match in BOT_START_PATTERN.finditer(text):
+        end = _trim_url_end(text, match.start(), match.end())
+        add_url(text[match.start() : end])
+    for e in entities:
+        if e.type == enums.MessageEntityType.TEXT_LINK and e.url:
+            add_url(e.url)
+    return found
+
+
+def text_post_fingerprint(message, chat):
+    """Compute a stable SHA-256 fingerprint for a text-only source post."""
+    require(message and not message.empty and message.chat and message.chat.id == chat)
+    text = str(message.text or "")
+    entities = [
+        (
+            e.type.name,
+            e.offset,
+            e.length,
+            e.url,
+            e.language,
+            e.custom_emoji_id,
+            getattr(e.user, "id", None),
+        )
+        for e in (message.entities or [])
+    ]
+    data = [chat, message.id, text, entities, str(buttons(message))]
+    return hashlib.sha256(json.dumps(data).encode()).hexdigest()
+
+
 def replace_links_in_caption(messages, link, position="after"):
-    """Return (text, entities) with old links in the post caption replaced by link."""
-    index = next((i for i, m in enumerate(messages) if m.caption), 0)
+    """Return (text, entities) with old bot ?start= links (or all URLs if none) replaced by link."""
+    index = next(
+        (
+            i
+            for i, m in enumerate(messages)
+            if (getattr(m, "caption", None) or getattr(m, "text", None))
+        ),
+        0,
+    )
     source = messages[index]
-    text = str(source.caption or "")
-    entities = [copy(e) for e in (source.caption_entities or [])]
+    text = str(getattr(source, "caption", None) or getattr(source, "text", None) or "")
+    raw_entities = (
+        getattr(source, "caption_entities", None)
+        or getattr(source, "entities", None)
+        or []
+    )
+    entities = [copy(e) for e in raw_entities]
     replaced = False
+
+    # Check if the post specifically contains bot ?start= fileshare links.
+    has_bot_start = any(
+        e.type == enums.MessageEntityType.TEXT_LINK and e.url and _is_bot_start_url(e.url)
+        for e in entities
+    ) or any(
+        _is_bot_start_url(text[m.start() : _trim_url_end(text, m.start(), m.end())])
+        for m in URL_PATTERN.finditer(text)
+    )
 
     # 1. Update clickable TEXT_LINK entities in place without touching their label text.
     for e in entities:
         if e.type == enums.MessageEntityType.TEXT_LINK and e.url:
-            e.url = link
-            replaced = True
+            if not has_bot_start or _is_bot_start_url(e.url):
+                e.url = link
+                replaced = True
 
     # 2. Collect raw URL spans (from regex + Telegram URL entities) and replace right-to-left.
     spans = []
     for match in URL_PATTERN.finditer(text):
-        end = match.end()
-        while end > match.start() and text[end - 1] in ".,;!?:)]}>":
-            end -= 1
+        end = _trim_url_end(text, match.start(), match.end())
         if end > match.start():
-            spans.append((match.start(), end))
+            candidate = text[match.start() : end]
+            if not has_bot_start or _is_bot_start_url(candidate):
+                spans.append((match.start(), end))
     for e in entities:
         if e.type == enums.MessageEntityType.URL:
             start = _utf16_to_py_index(text, e.offset)
             end = _utf16_to_py_index(text, e.offset + e.length)
             if 0 <= start < end <= len(text):
-                spans.append((start, end))
+                candidate = text[start:end]
+                if not has_bot_start or _is_bot_start_url(candidate):
+                    spans.append((start, end))
 
     # Merge overlapping spans so each old URL is replaced exactly once.
     merged = []

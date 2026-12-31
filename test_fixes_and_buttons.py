@@ -400,12 +400,12 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
         src, dest, db = -1001234567890, -1001234567891, -1001234567892
         url = "https://t.me/c/1234567890/"
 
-        # Unit checks for replace_links_in_caption (emoji UTF-16 offsets, raw URL, TEXT_LINK, no link, empty).
+        # Unit checks for replace_links_in_caption (emoji UTF-16 offsets, raw ?start= URL, TEXT_LINK, preserve channel URL, no link, empty).
         new_link = "https://t.me/examplebot?start=NEW"
         m_mixed = types.Message(
             id=1,
             chat=types.Chat(id=src, type=enums.ChatType.CHANNEL),
-            caption="🔥 Watch: https://t.me/oldbot?start=OLD. Click!",
+            caption="🔥 Watch: https://t.me/oldbot?start=OLD. Click!\nJoin: https://t.me/mychannel",
             caption_entities=[
                 types.MessageEntity(
                     type=enums.MessageEntityType.URL, offset=10, length=29
@@ -414,12 +414,15 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
                     type=enums.MessageEntityType.TEXT_LINK,
                     offset=41,
                     length=6,
-                    url="https://example.com/old",
+                    url="https://t.me/oldbot?start=OLD2",
                 ),
             ],
         )
         replaced_text, replaced_ents = replace_links_in_caption([m_mixed], new_link)
-        self.assertEqual(replaced_text, f"🔥 Watch: {new_link}. Click!")
+        self.assertEqual(
+            replaced_text,
+            f"🔥 Watch: {new_link}. Click!\nJoin: https://t.me/mychannel",
+        )
         self.assertEqual(len(replaced_ents), 1)
         self.assertEqual(replaced_ents[0].type, enums.MessageEntityType.TEXT_LINK)
         self.assertEqual(replaced_ents[0].url, new_link)
@@ -568,6 +571,186 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(dest_sends), 1)
             self.assertEqual(len(tg.text_posts), 0)
             self.assertTrue(dest_sends[0][2]["caption"].startswith("https://t.me/examplebot?start="))
+
+    async def test_text_only_bot_start_link_conversion(self):
+        from mapping import extract_bot_start_links
+        from worker import Worker
+
+        src, dest, db, old_bot_chat = -1001234567890, -1001234567891, -1001234567892, 999888
+        old_link = "https://t.me/HIPHUB_FAMP_BOT?start=Z2V0LTI1NzY1Njg2MzU0MDU2MjQ4LTI1NzY1Njg2MzU0MDU2MjQ4"
+        post_text = f"🔥 Watch now:\n{old_link}\nJoin: https://t.me/mychannel"
+
+        src_msg = types.Message(
+            id=1,
+            chat=types.Chat(id=src, type=enums.ChatType.CHANNEL),
+            text=post_text,
+        )
+        self.assertEqual(
+            extract_bot_start_links(src_msg),
+            [("hiphub_famp_bot", "Z2V0LTI1NzY1Njg2MzU0MDU2MjQ4LTI1NzY1Njg2MzU0MDU2MjQ4")],
+        )
+
+        class FakeUser:
+            is_connected = True
+            is_initialized = True
+
+            def __init__(self, send_media=True):
+                self.send_media = send_media
+                self.started = []
+
+            async def get_chat(self, channel):
+                return Obj(id=channel, type=enums.ChatType.CHANNEL, has_protected_content=False)
+
+            async def get_chat_member(self, channel, who):
+                return Obj(status=enums.ChatMemberStatus.MEMBER)
+
+            async def get_chat_history(self, target, limit=1):
+                if target == src:
+                    yield src_msg
+                    return
+                if not self.started:
+                    yield Obj(id=10, outgoing=False)
+                    return
+                if self.send_media:
+                    yield types.Message(
+                        id=12,
+                        chat=types.Chat(id=old_bot_chat, type=enums.ChatType.BOT),
+                        video=Obj(
+                            file_id="old-bot-vid",
+                            file_unique_id="old-bot-uniq",
+                            duration=60,
+                            width=1280,
+                            height=720,
+                        ),
+                        outgoing=False,
+                    )
+                else:
+                    yield types.Message(
+                        id=12,
+                        chat=types.Chat(id=old_bot_chat, type=enums.ChatType.BOT),
+                        text="Please join channel first",
+                        outgoing=False,
+                    )
+
+            async def send_message(self, target, text):
+                self.started.append((target, text))
+
+            async def get_messages(self, chat, ids, replies=0):
+                if chat == src:
+                    return src_msg
+                return [
+                    types.Message(
+                        id=12,
+                        chat=types.Chat(id=old_bot_chat, type=enums.ChatType.BOT),
+                        video=Obj(
+                            file_id="old-bot-vid",
+                            file_unique_id="old-bot-uniq",
+                            duration=60,
+                            width=1280,
+                            height=720,
+                        ),
+                    )
+                ]
+
+        class FakeBot:
+            def __init__(self):
+                self.db_store = {}
+                self.db_uploads = []
+                self.dest_posts = []
+
+            async def get_chat(self, c):
+                return Obj(id=c, type=enums.ChatType.CHANNEL, has_protected_content=False)
+
+            async def get_chat_member(self, c, u):
+                return Obj(
+                    status=enums.ChatMemberStatus.ADMINISTRATOR,
+                    privileges=Obj(can_post_messages=True),
+                    user=Obj(is_bot=True, id=u, username="examplebot"),
+                )
+
+            async def send_cached_media(self, c, file_id, **kwargs):
+                self.db_uploads.append((c, file_id, kwargs))
+                m = types.Message(
+                    id=77,
+                    chat=types.Chat(id=c, type=enums.ChatType.CHANNEL),
+                    video=Obj(
+                        file_id="db-vid",
+                        file_unique_id="old-bot-uniq",
+                        duration=60,
+                        width=1280,
+                        height=720,
+                    ),
+                    caption=kwargs.get("caption", ""),
+                )
+                self.db_store[77] = m
+                return m
+
+            async def get_messages(self, c, ids, replies=0):
+                return [self.db_store[i] for i in ids]
+
+            async def send_message(self, c, text, **kwargs):
+                self.dest_posts.append((c, text, kwargs))
+                return types.Message(
+                    id=88,
+                    chat=types.Chat(id=c, type=enums.ChatType.CHANNEL),
+                    text=text,
+                )
+
+        # Success case: fetches video from old bot, uploads media-only to DB, replaces ?start= link in DEST text post.
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(str(Path(tmp) / "queue.sqlite"))
+            self.addCleanup(store.sql.close)
+            with patch.dict(os.environ, self.env, clear=True):
+                cfg = app.settings()
+            app.command(store, cfg, f"/filebot add @ExampleBot {db}", 111)
+            app.command(store, cfg, "/filebot use @ExampleBot")
+            user = FakeUser(send_media=True)
+            bot = FakeBot()
+            worker = Worker(bot, store, cfg, Obj(client=user))
+            store.enqueue(["https://t.me/c/1234567890/1"], cfg)
+            with patch("worker.asyncio.sleep", new=AsyncMock()):
+                res = await worker.tick()
+            self.assertIn("Published", res)
+            self.assertEqual(
+                user.started,
+                [("hiphub_famp_bot", "/start Z2V0LTI1NzY1Njg2MzU0MDU2MjQ4LTI1NzY1Njg2MzU0MDU2MjQ4")],
+            )
+            self.assertEqual(len(bot.db_uploads), 1)
+            self.assertEqual(bot.db_uploads[0][0], db)
+            self.assertEqual(bot.db_uploads[0][2]["caption"], "")
+            self.assertEqual(len(bot.dest_posts), 1)
+            self.assertEqual(bot.dest_posts[0][0], dest)
+            self.assertNotIn("HIPHUB_FAMP_BOT", bot.dest_posts[0][1])
+            self.assertIn("https://t.me/examplebot?start=", bot.dest_posts[0][1])
+            self.assertIn("https://t.me/mychannel", bot.dest_posts[0][1])
+
+        # Gate case: old bot refuses / asks to join channel -> fails cleanly without uploading.
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(str(Path(tmp) / "queue.sqlite"))
+            self.addCleanup(store.sql.close)
+            with patch.dict(os.environ, self.env, clear=True):
+                cfg = app.settings()
+            app.command(store, cfg, f"/filebot add @ExampleBot {db}", 111)
+            app.command(store, cfg, "/filebot use @ExampleBot")
+            user = FakeUser(send_media=False)
+            bot = FakeBot()
+            worker = Worker(bot, store, cfg, Obj(client=user))
+            store.enqueue(["https://t.me/c/1234567890/1"], cfg)
+            real_loop = asyncio.get_running_loop()
+            ticks = {"n": 0}
+
+            def fast_time():
+                ticks["n"] += 10
+                return ticks["n"]
+
+            with (
+                patch("worker.asyncio.sleep", new=AsyncMock()),
+                patch.object(real_loop, "time", side_effect=fast_time),
+            ):
+                res = await worker.tick()
+            self.assertIn("did not send media directly", res)
+            self.assertEqual(bot.db_uploads, [])
+            self.assertEqual(bot.dest_posts, [])
 
     def test_source_ids_from_links_and_startup_message(self):
         self.assertEqual(
