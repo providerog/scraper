@@ -147,15 +147,6 @@ class Store:
             posts.append((src, mid))
         result = []
         for src, mid in posts:
-            row = self.sql.execute(
-                """SELECT DISTINCT jobs.id FROM jobs,json_each(data,'$.members') m
-                WHERE status!='Cancelled' AND json_extract(data,'$.src')=? AND m.value=?
-                AND json_extract(data,'$.dest')=?""",
-                (src, mid, config.dest),
-            ).fetchone()
-            if row:
-                result.append(f"duplicate #{row[0]}")
-                continue
             j = {
                 "src": src,
                 "mid": mid,

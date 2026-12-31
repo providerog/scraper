@@ -129,7 +129,6 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(Invalid):
             self.cmd(f"/filebot add @ExampleBot {B}")
         self.cmd(URL + "1")
-        self.assertIn("duplicate", self.cmd(URL + "1"))
         self.cmd(f"/filebot add @OtherBot {B}")
         self.cmd("/filebot use @OtherBot")
         self.cmd(URL + "2")
@@ -142,6 +141,10 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.tg.messages[A, 101].photo.file_id, "1")
         self.assertEqual(self.tg.messages[B, 101].photo.file_id, "2")
         self.assertIn("otherbot", self.s.job(2)["link"])
+        # Re-sending an already-processed link queues a fresh job instead of blocking as duplicate.
+        resend = self.cmd(URL + "1")
+        self.assertEqual(resend, "#3")
+        self.assertNotIn("duplicate", resend)
 
     async def test_album(self):
         self.tg.album = True
@@ -151,7 +154,9 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         await self.w.tick()
         self.assertEqual(self.s.job(1)["published"], [101, 102])
         self.assertEqual(self.tg.messages[DEST, 101].photo.file_id, "1")
-        self.assertIn("duplicate", await self.w.tick())
+        res = await self.w.tick()
+        self.assertNotIn("duplicate", res)
+        self.assertIn("#2", res)
         with self.assertRaises(Invalid):
             link_for("bot", A, [101, 103])
 

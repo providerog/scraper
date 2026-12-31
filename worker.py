@@ -287,18 +287,6 @@ class Worker:
         require(first.id in members and len(set(members)) == len(items))
         digest = fingerprint(items, j["src"], allow_protected=allow_protected)
         require(j.get("digest", digest) == digest, "source changed")
-        if len(items) > 1:
-            for other in self.store.find(
-                "Queued", "Failed", "Uncertain", "Published", "Link generated"
-            ):
-                if (
-                    other["id"] != j["id"]
-                    and other["src"] == j["src"]
-                    and other["dest"] == j["dest"]
-                    and set(other["members"]).intersection(members)
-                    and (other["id"] < j["id"] or other.get("digest"))
-                ):
-                    raise Invalid(f"duplicate album #{other['id']}")
 
         # Media post carrying an old bot ?start= link: fetch real media from old bot, keep source as preview.
         bot_links = extract_bot_start_links(items, exclude_bot=j["bot"])
