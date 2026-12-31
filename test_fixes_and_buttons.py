@@ -282,6 +282,117 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
         parsed = await utils.parse_messages(None, msg_list)
         self.assertEqual(parsed, [])
 
+    async def test_verify_hashes_handles_reencoded_photo_and_remuxed_video(self):
+        from PIL import Image
+        from mapping import Invalid
+        from media_transfer import verify_hashes
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src_img = Path(tmp) / "src.png"
+            reenc_img = Path(tmp) / "db.jpg"
+            wrong_img = Path(tmp) / "wrong.jpg"
+
+            # High-contrast horizontal/vertical gradient image survives JPEG re-encoding.
+            base = Image.new("RGB", (64, 64))
+            for y in range(64):
+                for x in range(64):
+                    base.putpixel((x, y), (x * 4, y * 4, ((x + y) * 2) % 255))
+            base.save(src_img, format="PNG")
+            base.resize((48, 48)).save(reenc_img, format="JPEG", quality=40)
+
+            inverted = Image.new("RGB", (64, 64))
+            for y in range(64):
+                for x in range(64):
+                    inverted.putpixel((x, y), (255 - x * 4, 255 - y * 4, 0))
+            inverted.save(wrong_img, format="JPEG", quality=80)
+
+            class FakeDownloader:
+                def __init__(self, payload_path):
+                    self.payload_path = payload_path
+
+                async def download_media(self, msg, file_name):
+                    Path(file_name).write_bytes(Path(self.payload_path).read_bytes())
+                    return file_name
+
+            def photo_msg(mid):
+                return types.Message(
+                    id=mid,
+                    chat=types.Chat(id=-1001234567892, type=enums.ChatType.CHANNEL),
+                    photo=Obj(file_id=f"p-{mid}", file_unique_id=f"pu-{mid}"),
+                )
+
+            # Re-encoded JPEG photo passes via perceptual dHash + aspect ratio.
+            await verify_hashes(
+                FakeDownloader(reenc_img),
+                [photo_msg(1)],
+                ["0" * 64],
+                "corning-test-",
+                source_client=FakeDownloader(src_img),
+                source_messages=[photo_msg(1)],
+            )
+
+            # Completely different photo is blocked.
+            with self.assertRaisesRegex(Invalid, "Uploaded photo differs"):
+                await verify_hashes(
+                    FakeDownloader(wrong_img),
+                    [photo_msg(1)],
+                    ["0" * 64],
+                    "corning-test-",
+                    source_client=FakeDownloader(src_img),
+                    source_messages=[photo_msg(1)],
+                )
+
+            # Remuxed video with matching duration + dimensions passes; mismatched duration fails.
+            vid_bytes = Path(tmp) / "vid.mp4"
+            vid_bytes.write_bytes(b"remuxed-video-bytes")
+
+            def video_msg(mid, duration, width, height):
+                return types.Message(
+                    id=mid,
+                    chat=types.Chat(id=-1001234567892, type=enums.ChatType.CHANNEL),
+                    video=Obj(
+                        file_id=f"v-{mid}",
+                        file_unique_id=f"vu-{mid}",
+                        duration=duration,
+                        width=width,
+                        height=height,
+                    ),
+                )
+
+            await verify_hashes(
+                FakeDownloader(vid_bytes),
+                [video_msg(1, 120, 1280, 720)],
+                ["0" * 64],
+                "corning-test-",
+                source_client=FakeDownloader(vid_bytes),
+                source_messages=[video_msg(1, 120, 1280, 720)],
+            )
+            with self.assertRaisesRegex(Invalid, "Uploaded video differs"):
+                await verify_hashes(
+                    FakeDownloader(vid_bytes),
+                    [video_msg(1, 30, 1280, 720)],
+                    ["0" * 64],
+                    "corning-test-",
+                    source_client=FakeDownloader(vid_bytes),
+                    source_messages=[video_msg(1, 120, 1280, 720)],
+                )
+
+            # Document still enforces strict SHA-256 match.
+            doc_msg = types.Message(
+                id=1,
+                chat=types.Chat(id=-1001234567892, type=enums.ChatType.CHANNEL),
+                document=Obj(file_id="d-1", file_unique_id="du-1", file_name="a.bin"),
+            )
+            with self.assertRaisesRegex(Invalid, "Uploaded document differs"):
+                await verify_hashes(
+                    FakeDownloader(vid_bytes),
+                    [doc_msg],
+                    ["0" * 64],
+                    "corning-test-",
+                    source_client=FakeDownloader(vid_bytes),
+                    source_messages=[doc_msg],
+                )
+
     async def test_auto_publish_replace_and_link_modes(self):
         from mapping import replace_links_in_caption
         from worker import Worker

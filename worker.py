@@ -276,6 +276,8 @@ class Worker:
                 stored,
                 j["transfer_hashes"],
                 temp_prefix(getattr(self.user_session, "directory", None)),
+                source_client=self.source_client(),
+                source_messages=items,
             )
         else:
             require(
@@ -352,8 +354,12 @@ class Worker:
         if j.get("transfer_hashes") is not None:
             require([x[0] for x in actual] == [x[0] for x in expected], "DB media type mismatch")
             await verify_hashes(
-                self.tg, stored, j["transfer_hashes"],
+                self.tg,
+                stored,
+                j["transfer_hashes"],
                 temp_prefix(getattr(self.user_session, "directory", None)),
+                source_client=self.source_client(),
+                source_messages=items,
             )
             j["uploaded_identity"] = actual
         else:
