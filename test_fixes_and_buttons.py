@@ -50,27 +50,57 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("/logout", app.command(self.store, self.cfg, "/start"))
 
     async def test_all_keyboards_are_serializable_with_new_style(self):
-        main = app.main_keyboard()
+        menu_owner = app.menu_keyboard(is_owner=True)
+        menu_admin = app.menu_keyboard(is_owner=False)
+        login_off = app.login_keyboard(False)
+        login_on = app.login_keyboard(True)
         preview = app.preview_keyboard({"id": 7, "link": "https://t.me/bot?start=abc"})
         queue_run = app.queue_keyboard(False)
         queue_pause = app.queue_keyboard(True)
-        settings = app.settings_keyboard()
+        settings_owner = app.settings_keyboard(is_owner=True)
+        settings_admin = app.settings_keyboard(is_owner=False)
         upd_req = app.update_keyboard("requested")
+        upd_run = app.update_keyboard("running")
         upd_idle = app.update_keyboard("idle")
 
-        for markup in (main, preview, queue_run, queue_pause, settings, upd_req, upd_idle):
+        for markup in (
+            menu_owner,
+            menu_admin,
+            login_off,
+            login_on,
+            preview,
+            queue_run,
+            queue_pause,
+            settings_owner,
+            settings_admin,
+            upd_req,
+            upd_run,
+            upd_idle,
+        ):
             await markup.write(None)
+            self.assertIsInstance(markup, types.InlineKeyboardMarkup)
 
-        flat_main = [b for row in main.keyboard for b in row]
-        self.assertIn("▸ sᴇᴛᴛɪɴɢs", flat_main)
-        self.assertIn("↻ ᴜᴘᴅᴀᴛᴇ", flat_main)
+        owner_cbs = [b.callback_data for row in menu_owner.inline_keyboard for b in row]
+        admin_cbs = [b.callback_data for row in menu_admin.inline_keyboard for b in row]
+        self.assertIn("login:menu", owner_cbs)
+        self.assertIn("admin:list", owner_cbs)
+        self.assertIn("update:status", owner_cbs)
+        self.assertNotIn("login:menu", admin_cbs)
+        self.assertNotIn("admin:list", admin_cbs)
+        self.assertNotIn("update:status", admin_cbs)
         self.assertEqual(preview.inline_keyboard[0][0].text, "▸ ᴏᴘᴇɴ ʟɪɴᴋ")
         self.assertEqual(preview.inline_keyboard[1][0].callback_data, "confirm:7")
         self.assertEqual(preview.inline_keyboard[1][1].callback_data, "cancel:7")
         self.assertEqual(queue_run.inline_keyboard[0][0].callback_data, "queue:pause")
         self.assertEqual(queue_pause.inline_keyboard[0][0].callback_data, "queue:resume")
         self.assertEqual(upd_req.inline_keyboard[0][1].callback_data, "update:cancel")
-        self.assertEqual(upd_idle.inline_keyboard[0][1].callback_data, "ui:close")
+        self.assertEqual(upd_idle.inline_keyboard[0][0].callback_data, "update:start")
+        self.assertEqual(upd_run.inline_keyboard[0][0].callback_data, "update:status")
+        self.assertEqual(login_off.inline_keyboard[0][1].callback_data, "login:qr")
+        self.assertEqual(login_on.inline_keyboard[0][0].callback_data, "login:logout")
+        self.assertFalse(hasattr(app, "main_keyboard"))
+        self.assertTrue(any(c.command == "start" for c in app.bot_commands_menu()))
+        self.assertTrue(any(c.command == "admin" for c in app.bot_commands_menu()))
 
     def test_audio_metadata_defaults_to_empty_strings(self):
         opts = media_options(

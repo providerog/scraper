@@ -44,14 +44,57 @@ BUTTON_COMMANDS = {
 }
 
 
-def main_keyboard():
-    return types.ReplyKeyboardMarkup(
+def menu_keyboard(is_owner=True):
+    rows = [
         [
-            ["▸ sᴇᴛᴛɪɴɢs", "▸ ǫᴜᴇᴜᴇ"],
-            ["▸ ᴘʀᴇᴠɪᴇᴡ", "▸ ғɪʟᴇʙᴏᴛs"],
-            ["◈ ʟᴏɢɪɴ", "↻ ᴜᴘᴅᴀᴛᴇ"],
+            types.InlineKeyboardButton("▸ sᴇᴛᴛɪɴɢs", callback_data="settings:refresh"),
+            types.InlineKeyboardButton("▸ ǫᴜᴇᴜᴇ", callback_data="queue:refresh"),
         ],
-        resize_keyboard=True,
+        [
+            types.InlineKeyboardButton("▸ ᴘʀᴇᴠɪᴇᴡ", callback_data="preview:show"),
+            types.InlineKeyboardButton("▸ ғɪʟᴇʙᴏᴛs", callback_data="filebot:list"),
+        ],
+    ]
+    if is_owner:
+        rows.append(
+            [
+                types.InlineKeyboardButton("◈ ᴀᴅᴍɪɴs", callback_data="admin:list"),
+                types.InlineKeyboardButton("◈ ʟᴏɢɪɴ", callback_data="login:menu"),
+            ]
+        )
+        rows.append(
+            [
+                types.InlineKeyboardButton("↻ ᴜᴘᴅᴀᴛᴇ", callback_data="update:status"),
+                types.InlineKeyboardButton("✕ ᴄʟᴏsᴇ", callback_data="ui:close"),
+            ]
+        )
+    else:
+        rows.append([types.InlineKeyboardButton("✕ ᴄʟᴏsᴇ", callback_data="ui:close")])
+    return types.InlineKeyboardMarkup(rows)
+
+
+def login_keyboard(is_active=False):
+    if is_active:
+        return types.InlineKeyboardMarkup(
+            [
+                [
+                    types.InlineKeyboardButton("✕ ʟᴏɢᴏᴜᴛ", callback_data="login:logout"),
+                    types.InlineKeyboardButton("◂ ᴍᴇɴᴜ", callback_data="menu:home"),
+                ],
+                [types.InlineKeyboardButton("✕ ᴄʟᴏsᴇ", callback_data="ui:close")],
+            ]
+        )
+    return types.InlineKeyboardMarkup(
+        [
+            [
+                types.InlineKeyboardButton("◈ ᴘʜᴏɴᴇ ʟᴏɢɪɴ", callback_data="login:phone"),
+                types.InlineKeyboardButton("◈ ǫʀ ʟᴏɢɪɴ", callback_data="login:qr"),
+            ],
+            [
+                types.InlineKeyboardButton("◂ ᴍᴇɴᴜ", callback_data="menu:home"),
+                types.InlineKeyboardButton("✕ ᴄʟᴏsᴇ", callback_data="ui:close"),
+            ],
+        ]
     )
 
 
@@ -82,47 +125,74 @@ def queue_keyboard(paused):
             ],
             [
                 types.InlineKeyboardButton("◈ ᴄᴏᴍᴘʟᴇᴛᴇᴅ", callback_data="queue:done"),
-                types.InlineKeyboardButton("✕ ᴄʟᴏsᴇ", callback_data="ui:close"),
-            ],
-        ]
-    )
-
-
-def settings_keyboard():
-    return types.InlineKeyboardMarkup(
-        [
-            [
-                types.InlineKeyboardButton("▸ ғɪʟᴇʙᴏᴛs", callback_data="filebot:list"),
-                types.InlineKeyboardButton("▸ ᴘᴏsɪᴛɪᴏɴ", callback_data="position:toggle"),
-            ],
-            [
-                types.InlineKeyboardButton("◈ ᴀᴅᴍɪɴs", callback_data="admin:list"),
-                types.InlineKeyboardButton("↻ ʀᴇғʀᴇsʜ", callback_data="settings:refresh"),
+                types.InlineKeyboardButton("◂ ᴍᴇɴᴜ", callback_data="menu:home"),
             ],
             [types.InlineKeyboardButton("✕ ᴄʟᴏsᴇ", callback_data="ui:close")],
         ]
     )
 
 
+def settings_keyboard(is_owner=True):
+    rows = [
+        [
+            types.InlineKeyboardButton("▸ ғɪʟᴇʙᴏᴛs", callback_data="filebot:list"),
+            types.InlineKeyboardButton("▸ ᴘᴏsɪᴛɪᴏɴ", callback_data="position:toggle"),
+        ]
+    ]
+    if is_owner:
+        rows.append(
+            [
+                types.InlineKeyboardButton("◈ ᴀᴅᴍɪɴs", callback_data="admin:list"),
+                types.InlineKeyboardButton("↻ ʀᴇғʀᴇsʜ", callback_data="settings:refresh"),
+            ]
+        )
+    else:
+        rows.append(
+            [types.InlineKeyboardButton("↻ ʀᴇғʀᴇsʜ", callback_data="settings:refresh")]
+        )
+    rows.append(
+        [
+            types.InlineKeyboardButton("◂ ᴍᴇɴᴜ", callback_data="menu:home"),
+            types.InlineKeyboardButton("✕ ᴄʟᴏsᴇ", callback_data="ui:close"),
+        ]
+    )
+    return types.InlineKeyboardMarkup(rows)
+
+
 def update_keyboard(state=None):
-    second = (
-        types.InlineKeyboardButton("✕ ᴄᴀɴᴄᴇʟ", callback_data="update:cancel")
-        if state == "requested"
-        else types.InlineKeyboardButton("✕ ᴄʟᴏsᴇ", callback_data="ui:close")
-    )
+    if state == "requested":
+        top = [
+            types.InlineKeyboardButton("↻ sᴛᴀᴛᴜs", callback_data="update:status"),
+            types.InlineKeyboardButton("✕ ᴄᴀɴᴄᴇʟ", callback_data="update:cancel"),
+        ]
+    elif state in ("running", "replacing"):
+        top = [types.InlineKeyboardButton("↻ sᴛᴀᴛᴜs", callback_data="update:status")]
+    else:
+        top = [
+            types.InlineKeyboardButton("▸ sᴛᴀʀᴛ ᴜᴘᴅᴀᴛᴇ", callback_data="update:start"),
+            types.InlineKeyboardButton("↻ sᴛᴀᴛᴜs", callback_data="update:status"),
+        ]
     return types.InlineKeyboardMarkup(
-        [[types.InlineKeyboardButton("↻ sᴛᴀᴛᴜs", callback_data="update:status"), second]]
+        [
+            top,
+            [
+                types.InlineKeyboardButton("◂ ᴍᴇɴᴜ", callback_data="menu:home"),
+                types.InlineKeyboardButton("✕ ᴄʟᴏsᴇ", callback_data="ui:close"),
+            ],
+        ]
     )
 
 
-def markup_for_command(store, text):
+def markup_for_command(store, text, is_owner=True):
     args = text.split()
     if not args:
         return None
     cmd = args[0].lower().split("@", 1)[0]
     sub = args[1:]
-    if cmd in ("/settings", "/source", "/destination", "/position", "/admin"):
-        return settings_keyboard()
+    if cmd == "/start":
+        return menu_keyboard(is_owner=is_owner)
+    if cmd in ("/settings", "/source", "/destination", "/position", "/admin", "/filebot"):
+        return settings_keyboard(is_owner=is_owner)
     if cmd == "/queue" and (
         not sub or sub in (["done"], ["pause"], ["resume"])
     ):
@@ -134,6 +204,24 @@ def markup_for_command(store, text):
         if jobs and jobs[0]["status"] == "Link generated" and jobs[0].get("link"):
             return preview_keyboard(jobs[0])
     return None
+
+
+def bot_commands_menu():
+    return [
+        types.BotCommand("start", "Open inline control menu"),
+        types.BotCommand("settings", "Show routes and settings"),
+        types.BotCommand("queue", "View active queue"),
+        types.BotCommand("preview", "Resend pending preview"),
+        types.BotCommand("confirm", "Approve preview by job ID"),
+        types.BotCommand("destination", "Set destination channel"),
+        types.BotCommand("filebot", "Manage Corning bots"),
+        types.BotCommand("source", "Manually add or remove source"),
+        types.BotCommand("position", "Set link position before/after"),
+        types.BotCommand("login", "Connect Telegram user account (owner)"),
+        types.BotCommand("logout", "Disconnect user account (owner)"),
+        types.BotCommand("admin", "Manage authorized admins (owner)"),
+        types.BotCommand("update", "Update deployment from GitHub (owner)"),
+    ]
 
 
 def get_admins(store):
@@ -514,7 +602,7 @@ async def main():
     async def notify(text, reply_markup=None, chat_id=None):
         text = text or "(empty)"
         target = cfg.owner if chat_id is None else chat_id
-        markup = main_keyboard() if reply_markup is None else reply_markup
+        markup = reply_markup
         chunks = [text[offset : offset + 3500] for offset in range(0, len(text), 3500)]
         for index, chunk in enumerate(chunks):
             chunk_markup = markup if index == len(chunks) - 1 else None
@@ -726,7 +814,9 @@ async def main():
                     require(all(i < 2**31 for i in ids), "Invalid DB message ID")
                     response = await worker.recover_upload(store.job(int(parts[2])), ids)
                 else:
-                    response_markup = markup_for_command(store, effective_text)
+                    response_markup = markup_for_command(
+                        store, effective_text, is_owner=is_owner
+                    )
                     response = command(
                         store, cfg, effective_text, resolved_bot, actor_id=actor
                     )
@@ -735,7 +825,9 @@ async def main():
                             map(str, auto_added)
                         )
                     if parts and parts[0] in ("/queue", "/update"):
-                        response_markup = markup_for_command(store, effective_text)
+                        response_markup = markup_for_command(
+                            store, effective_text, is_owner=is_owner
+                        )
         except Invalid as e:
             response = str(e)
             response_markup = None
@@ -749,8 +841,10 @@ async def main():
 
     @client.on_callback_query(authorized_filter)
     async def handle_callback(_, query):
+        nonlocal qr_task
         data = query.data or ""
         actor = query.from_user.id
+        is_owner = actor == cfg.owner
         try:
             if data == "ui:close":
                 await query.answer()
@@ -760,7 +854,18 @@ async def main():
                     pass
                 return
             async with operation_lock:
-                if data.startswith("confirm:") and data[8:].isdigit():
+                if data == "menu:home":
+                    response = command(store, cfg, "/start", actor_id=actor)
+                    await query.answer("Menu")
+                    await edit_panel(query, response, menu_keyboard(is_owner=is_owner))
+                elif data == "preview:show":
+                    jobs = store.find(*ACTIVE)
+                    if jobs and jobs[0]["status"] == "Link generated" and jobs[0].get("link"):
+                        await query.answer("Preview")
+                        await edit_panel(query, summary(jobs[0]), preview_keyboard(jobs[0]))
+                    else:
+                        await query.answer("No pending preview", show_alert=True)
+                elif data.startswith("confirm:") and data[8:].isdigit():
                     job_id = data[8:]
                     response = command(store, cfg, f"/confirm {job_id}", actor_id=actor)
                     await query.answer(f"Confirmed #{job_id}")
@@ -791,20 +896,57 @@ async def main():
                 elif data == "settings:refresh":
                     response = command(store, cfg, "/settings", actor_id=actor)
                     await query.answer("Refreshed")
-                    await edit_panel(query, response, settings_keyboard())
+                    await edit_panel(query, response, settings_keyboard(is_owner=is_owner))
                 elif data == "filebot:list":
                     response = command(store, cfg, "/filebot list", actor_id=actor)
                     await query.answer("Filebots")
-                    await edit_panel(query, response, settings_keyboard())
+                    await edit_panel(query, response, settings_keyboard(is_owner=is_owner))
                 elif data == "position:toggle":
                     next_pos = "before" if cfg.position == "after" else "after"
                     response = command(store, cfg, f"/position {next_pos}", actor_id=actor)
                     await query.answer(f"Position: {next_pos}")
-                    await edit_panel(query, response, settings_keyboard())
+                    await edit_panel(query, response, settings_keyboard(is_owner=is_owner))
                 elif data == "admin:list":
                     response = command(store, cfg, "/admin list", actor_id=actor)
                     await query.answer("Admins")
-                    await edit_panel(query, response, settings_keyboard())
+                    await edit_panel(query, response, settings_keyboard(is_owner=is_owner))
+                elif data == "login:menu":
+                    require(is_owner, "owner only")
+                    active = bool(
+                        user_session.client and user_session.client.is_initialized
+                    )
+                    status_text = "Active" if active else "Offline"
+                    await query.answer("Login menu")
+                    await edit_panel(
+                        query,
+                        f"User session: {status_text}\nChoose a login option or use /login, /login qr, /login cancel, /logout.",
+                        login_keyboard(active),
+                    )
+                elif data == "login:phone":
+                    require(is_owner, "owner only")
+                    response = await user_session.begin()
+                    await query.answer("Phone login")
+                    await notify(response, chat_id=actor)
+                elif data == "login:qr":
+                    require(is_owner, "owner only")
+                    response = await user_session.begin_qr()
+                    if user_session.stage == "qr":
+                        qr_task = asyncio.create_task(qr_login())
+                    await query.answer("QR login")
+                    await notify(response, chat_id=actor)
+                elif data == "login:logout":
+                    require(is_owner, "owner only")
+                    response = await user_session.logout()
+                    await query.answer("Logged out")
+                    await edit_panel(query, response, login_keyboard(False))
+                elif data == "update:start":
+                    response = command(store, cfg, "/update", actor_id=actor)
+                    await query.answer("Update requested")
+                    await edit_panel(
+                        query,
+                        response,
+                        update_keyboard(store.get("update", {}).get("state")),
+                    )
                 elif data == "update:status":
                     response = command(store, cfg, "/update status", actor_id=actor)
                     await query.answer("Status updated")
@@ -881,7 +1023,14 @@ async def main():
                     await user_session.close()
                     print("User session restore timed out; use /login", flush=True)
             try:
-                await notify(startup_message(client, store, cfg, user_session))
+                await client.set_bot_commands(bot_commands_menu())
+            except Exception:
+                pass
+            try:
+                await notify(
+                    startup_message(client, store, cfg, user_session),
+                    reply_markup=types.ReplyKeyboardRemove(),
+                )
             except Exception as exc:  # noqa: BLE001 - never block startup on notification errors
                 print("Startup notify failed:", type(exc).__name__, flush=True)
             tasks = [asyncio.create_task(fn()) for fn in (loop, health, idle)]
