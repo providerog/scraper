@@ -274,6 +274,14 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("removed", app.command(self.store, self.cfg, "/admin clear", actor_id=1))
         self.assertEqual(app.get_admins(self.store), [])
 
+    async def test_pyrofork_messages_accepts_missing_topics(self):
+        from pyrogram import raw, utils
+
+        msg_list = raw.types.messages.Messages(messages=[], users=[], chats=[])
+        self.assertEqual(msg_list.topics, [])
+        parsed = await utils.parse_messages(None, msg_list)
+        self.assertEqual(parsed, [])
+
     def test_source_ids_from_links_and_startup_message(self):
         self.assertEqual(
             app.source_ids_from_links(

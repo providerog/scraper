@@ -2,10 +2,39 @@
 
 import base64
 import hashlib
+import inspect
 import json
 from copy import copy
 
-from pyrogram import enums, types
+from pyrogram import enums, raw, types
+
+
+def _patch_pyrofork_messages():
+    """Work around pyrofork 2.3.69 omitting required `topics` in send_media_group.py:549."""
+    cls = raw.types.messages.Messages
+    original_init = cls.__init__
+    params = inspect.signature(original_init).parameters
+    if (
+        getattr(cls, "_corning_topics_patched", False)
+        or "topics" not in params
+        or params["topics"].default is not inspect.Parameter.empty
+    ):
+        return
+
+    def __init__(self, *, messages, chats, users, topics=None):
+        original_init(
+            self,
+            messages=messages,
+            topics=[] if topics is None else topics,
+            chats=chats,
+            users=users,
+        )
+
+    cls.__init__ = __init__
+    cls._corning_topics_patched = True
+
+
+_patch_pyrofork_messages()
 
 
 class Invalid(Exception):
