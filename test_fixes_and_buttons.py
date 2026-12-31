@@ -1116,6 +1116,19 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
         app.command(self.store, self.cfg, "/filebot remove @Meloni_robot")
         self.assertNotIn("meloni_robot", self.cfg.bindings)
 
+        # Shorthand: /Filebot add botusername db_id dest_id (no @, sets destination & auto-selects bot).
+        res = app.command(
+            self.store,
+            self.cfg,
+            "/Filebot add Meloni_robot -1003992019843 -1004444444444",
+            555,
+        )
+        self.assertEqual(self.cfg.bindings["meloni_robot"], [555, -1003992019843])
+        self.assertEqual(self.cfg.dest, -1004444444444)
+        self.assertEqual(self.store.get("selected"), "meloni_robot")
+        self.assertIn("*@meloni_robot -1003992019843", res)
+        self.assertIn("Destination: -1004444444444", res)
+
     def test_prepare_bot_session_persists_and_invalidates_on_token_change(self):
         with tempfile.TemporaryDirectory() as tmp:
             data_dir = Path(tmp)

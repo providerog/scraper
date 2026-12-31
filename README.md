@@ -47,7 +47,7 @@ Keep `.env` and `data/` out of Git.
 - `/mode auto|preview` — `auto` (default) publishes straight to destination; `preview` waits for `/confirm ID`
 - `/caption replace|link|keep` — `replace` (default) uploads media-only to DB and sends text-only caption with old links replaced to destination; `link` sends media + link only; `keep` sends media + original caption + link
 - `/destination set -100CHANNEL_ID` — set destination channel (bot must be admin with post rights)
-- `/filebot add @BotUsername -100DATABASE_ID` — bind a Corning bot to its unprotected database channel
+- `/filebot add botusername -100DB_ID [-100DEST_ID]` — bind a Corning bot to its database channel (optional destination ID also sets destination and auto-selects the bot; `@` optional)
 - `/filebot use @BotUsername` | `/filebot list` | `/filebot remove @BotUsername` | `/filebot off`
 - `/source add|remove -100CHANNEL_ID` — manually manage sources (optional; sending a post link auto-adds accessible sources)
 - `/position before|after` — where to place the Corning link if the caption has no old link (or when `caption=keep`)

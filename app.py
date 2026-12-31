@@ -23,7 +23,7 @@ from user_session import UserSession
 from worker import Worker, summary
 
 IST = timezone(timedelta(hours=5, minutes=30))
-BUILD_VERSION = "v2.6"
+BUILD_VERSION = "v2.7"
 OWNER_ONLY_COMMANDS = {"/login", "/logout", "/admin", "/update"}
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 BANNER_TITLES = {
@@ -498,7 +498,7 @@ def command(store, cfg, text, resolved_bot=None, actor_id=None):
             + command(store, cfg, "/filebot list")
             + "\n/source add|remove -100CHANNEL_ID (or just send a post link)"
             "\n/destination set -100CHANNEL_ID"
-            "\n/filebot add @BotUsername -100DATABASE_ID"
+            "\n/filebot add botusername -100DB_ID [-100DEST_ID]"
             "\n/mode auto|preview • /caption replace|link|keep • /position before|after"
             "\n/admin add|remove USER_ID"
         )
@@ -575,11 +575,19 @@ def command(store, cfg, text, resolved_bot=None, actor_id=None):
         if args == ["off"]:
             store.set("selected", None)
             return "New submissions disabled"
+        action = args[0].lower() if args else ""
         require(
-            len(args) >= 2 and args[1].startswith("@"), "expected action @BotUsername"
+            len(args) >= 2 and (args[1].startswith("@") or action in ("add", "use", "remove")),
+            "expected action @BotUsername",
         )
-        name = args[1][1:].lower()
-        if args[0] == "add" and len(args) == 3:
+        name = args[1].lstrip("@").lower()
+        if action == "add" and len(args) in (3, 4):
+            dest_override = None
+            if len(args) == 4:
+                try:
+                    dest_override = int(args[3])
+                except ValueError:
+                    raise Invalid("invalid destination channel ID")
             binding = cfg.bindings.get(name)
             if resolved_bot is not None:
                 require(
@@ -595,16 +603,27 @@ def command(store, cfg, text, resolved_bot=None, actor_id=None):
                 )
                 new_bindings = dict(cfg.bindings)
                 new_bindings[name] = proposed
-                set_routes(store, cfg, bindings=new_bindings)
+                route_updates = {"bindings": new_bindings}
+                if dest_override is not None:
+                    route_updates["dest"] = dest_override
+                set_routes(store, cfg, **route_updates)
                 binding = proposed
+            elif dest_override is not None:
+                set_routes(store, cfg, dest=dest_override)
             require(
                 binding and str(binding[1]) == args[2], "check bot/database pairing"
             )
             bots[name] = binding
             store.set("bots", bots)
-        elif name in bots and args[0] == "use":
+            if dest_override is not None:
+                store.set("selected", name)
+                return (
+                    command(store, cfg, "/filebot list")
+                    + f"\nDestination: {cfg.dest}"
+                )
+        elif name in bots and action == "use":
             store.set("selected", name)
-        elif args[0] == "remove" and (name in bots or name in cfg.bindings):
+        elif action == "remove" and (name in bots or name in cfg.bindings):
             bots.pop(name, None)
             store.set("bots", bots)
             if name == selected:
@@ -1026,8 +1045,10 @@ async def main():
                                 sources=sorted(cfg.sources | set(new_sources)),
                             )
                             auto_added = new_sources
-                if len(parts) == 4 and parts[:2] == ["/filebot", "add"]:
-                    bot = await client.get_users(parts[2])
+                cmd_head = parts[0].lower().split("@", 1)[0] if parts else ""
+                sub_head = parts[1].lower() if len(parts) > 1 else ""
+                if cmd_head == "/filebot" and sub_head == "add" and len(parts) in (4, 5):
+                    bot = await client.get_users(parts[2].lstrip("@"))
                     require(
                         bot.is_bot
                         and (bot.username or "").lower()
@@ -1040,6 +1061,18 @@ async def main():
                         raise Invalid("invalid channel ID")
                     await worker.admin(channel, "me")
                     await worker.admin(channel, bot.id)
+                    if len(parts) == 5:
+                        try:
+                            dest_channel = int(parts[4])
+                        except ValueError:
+                            raise Invalid("invalid destination channel ID")
+                        dest_chat = await client.get_chat(dest_channel)
+                        require(
+                            dest_chat.type == enums.ChatType.CHANNEL
+                            and dest_chat.id == dest_channel,
+                            "expected destination channel",
+                        )
+                        await worker.admin(dest_channel, "me")
                     resolved_bot = bot.id
                 if (len(parts) == 3 and parts[:2] == ["/source", "add"]) or (
                     len(parts) == 3 and parts[:2] == ["/destination", "set"]
