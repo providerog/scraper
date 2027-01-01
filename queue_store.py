@@ -217,6 +217,7 @@ class Store:
         for j in failed:
             j["approved"] = False
             j.pop("bot_source", None)
+            j.pop("auto_retries", None)
             self.save(j, "Queued")
         return len(failed)
 

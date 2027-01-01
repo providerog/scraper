@@ -145,9 +145,12 @@ class Worker:
         )
         last_id = 0
         try:
-            async for m in source.get_chat_history(bot_username, limit=1):
-                last_id = m.id
-                break
+            try:
+                async for m in source.get_chat_history(bot_username, limit=1):
+                    last_id = m.id
+                    break
+            except (errors.PeerIdInvalid, errors.ChannelInvalid, errors.BadRequest):
+                last_id = 0
             await source.send_message(bot_username, f"/start {payload}")
         except (
             errors.AuthKeyUnregistered,
@@ -212,15 +215,20 @@ class Worker:
             saved.get("bot") == b and saved.get("payload") == p for b, p in bot_links
         ):
             try:
-                raw_msgs = await source.get_messages(saved["chat"], saved["mids"], replies=0)
-            except errors.PeerIdInvalid:
-                await source.get_users(saved["bot"])
-                raw_msgs = await source.get_messages(saved["chat"], saved["mids"], replies=0)
-            media_items = raw_msgs if isinstance(raw_msgs, list) else [raw_msgs]
-            media_chat = saved["chat"]
-            identity(media_items, media_chat, allow_protected=True)
-            j["bot_source"] = {**saved, "has_preview": bool(has_preview)}
-            return media_items, media_chat
+                try:
+                    raw_msgs = await source.get_messages(saved["chat"], saved["mids"], replies=0)
+                except errors.PeerIdInvalid:
+                    await source.get_users(saved["bot"])
+                    raw_msgs = await source.get_messages(saved["chat"], saved["mids"], replies=0)
+                media_items = raw_msgs if isinstance(raw_msgs, list) else [raw_msgs]
+                media_chat = saved["chat"]
+                identity(media_items, media_chat, allow_protected=True)
+                j["bot_source"] = {**saved, "has_preview": bool(has_preview)}
+                return media_items, media_chat
+            except (Invalid, errors.BadRequest):
+                if j.get("uploads"):
+                    raise
+                j.pop("bot_source", None)
 
         last_err = None
         last_verify_err = None
@@ -427,6 +435,13 @@ class Worker:
         except (Invalid, errors.FloodWait, errors.BadRequest, errors.Forbidden):
             self.store.save(j, "Processing", "send rejected")
             raise
+        require(
+            sent and all(m and getattr(m, "id", 0) > 0 for m in sent),
+            "invalid sent messages",
+        )
+        raw_ids = [m.id for m in sent]
+        if len(raw_ids) == len(set(raw_ids)) and raw_ids != sorted(raw_ids):
+            sent = sorted(sent, key=lambda m: m.id)
         if publish and ready_post:
             preview_items = caption_items or items
             actual_kinds = [x[0] for x in identity(sent, chat)]
@@ -460,9 +475,6 @@ class Worker:
             )
             require(identity(sent, chat) == expected)
         ids = [m.id for m in sent]
-        if len(ids) == len(set(ids)) and ids and min(ids) > 0 and ids != sorted(ids):
-            sent = sorted(sent, key=lambda m: m.id)
-            ids = [m.id for m in sent]
         require(ids == sorted(set(ids)) and ids and min(ids) > 0, f"invalid uploaded IDs: {ids}")
         j[field] = ids
         self.store.save(

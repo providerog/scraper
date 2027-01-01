@@ -24,7 +24,7 @@ from watermark import DEFAULT_POSITION, DEFAULT_TEXT, POSITIONS, normalize_confi
 from worker import Worker, summary
 
 IST = timezone(timedelta(hours=5, minutes=30))
-BUILD_VERSION = "v2.13"
+BUILD_VERSION = "v2.14"
 OWNER_ONLY_COMMANDS = {"/login", "/logout", "/admin", "/update"}
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 BANNER_TITLES = {
@@ -801,8 +801,12 @@ def command(store, cfg, text, resolved_bot=None, actor_id=None):
         waiting = [j for j in jobs if j["status"] in ("Queued", "Link generated")]
         require(waiting, "no waiting job")
         targets = waiting[:1] if args == ["cancel"] else waiting
+        cancelled_ids = {j["id"] for j in targets}
         for j in targets:
             store.save(j, "Cancelled")
+        pr = store.get("paused_reason")
+        if isinstance(pr, dict) and pr.get("job_id") in cancelled_ids:
+            store.set("paused_reason", None)
         return f"Cancelled {len(targets)} waiting job(s)"
     if args[0] == "resolve" and len(args) >= 2 and args[1].isdigit():
         j = store.job(int(args[1]))
@@ -920,24 +924,46 @@ async def main():
         ):
             caption_html = format_ui_html(text, banner)
             if len(caption_html) <= 1020:
-                media = banner_file_ids.get(banner) or str(banner_path)
+                cached_id = banner_file_ids.get(banner)
                 try:
-                    sent = await client.send_photo(
-                        target,
-                        media,
-                        caption=caption_html,
-                        parse_mode=enums.ParseMode.HTML,
-                        reply_markup=markup,
-                    )
-                except errors.FloodWait as e:
-                    await asyncio.sleep(e.value)
-                    sent = await client.send_photo(
-                        target,
-                        media,
-                        caption=caption_html,
-                        parse_mode=enums.ParseMode.HTML,
-                        reply_markup=markup,
-                    )
+                    if cached_id:
+                        try:
+                            sent = await client.send_photo(
+                                target,
+                                cached_id,
+                                caption=caption_html,
+                                parse_mode=enums.ParseMode.HTML,
+                                reply_markup=markup,
+                            )
+                        except errors.FloodWait as e:
+                            await asyncio.sleep(e.value)
+                            sent = await client.send_photo(
+                                target,
+                                cached_id,
+                                caption=caption_html,
+                                parse_mode=enums.ParseMode.HTML,
+                                reply_markup=markup,
+                            )
+                    else:
+                        with open(banner_path, "rb") as photo_file:
+                            try:
+                                sent = await client.send_photo(
+                                    target,
+                                    photo_file,
+                                    caption=caption_html,
+                                    parse_mode=enums.ParseMode.HTML,
+                                    reply_markup=markup,
+                                )
+                            except errors.FloodWait as e:
+                                await asyncio.sleep(e.value)
+                                photo_file.seek(0)
+                                sent = await client.send_photo(
+                                    target,
+                                    photo_file,
+                                    caption=caption_html,
+                                    parse_mode=enums.ParseMode.HTML,
+                                    reply_markup=markup,
+                                )
                 except Exception:  # noqa: BLE001 - fall back to text if photo fails
                     sent = None
                 if sent is not None:
@@ -965,16 +991,27 @@ async def main():
         banner_path = ASSETS_DIR / f"{banner}.jpg" if banner in BANNER_TITLES else None
         if is_photo and len(styled) <= 1020:
             if banner_path and banner_path.is_file() and hasattr(query.message, "edit_media"):
-                media = banner_file_ids.get(banner) or str(banner_path)
+                cached_id = banner_file_ids.get(banner)
                 try:
-                    updated = await query.message.edit_media(
-                        types.InputMediaPhoto(
-                            media=media,
-                            caption=styled,
-                            parse_mode=enums.ParseMode.HTML,
-                        ),
-                        reply_markup=reply_markup,
-                    )
+                    if cached_id:
+                        updated = await query.message.edit_media(
+                            types.InputMediaPhoto(
+                                media=cached_id,
+                                caption=styled,
+                                parse_mode=enums.ParseMode.HTML,
+                            ),
+                            reply_markup=reply_markup,
+                        )
+                    else:
+                        with open(banner_path, "rb") as photo_file:
+                            updated = await query.message.edit_media(
+                                types.InputMediaPhoto(
+                                    media=photo_file,
+                                    caption=styled,
+                                    parse_mode=enums.ParseMode.HTML,
+                                ),
+                                reply_markup=reply_markup,
+                            )
                     if (
                         updated
                         and getattr(updated, "photo", None)
@@ -1211,14 +1248,14 @@ async def main():
                         )
                         await worker.admin(dest_channel, "me")
                     resolved_bot = bot.id
-                if (len(parts) == 3 and parts[:2] == ["/source", "add"]) or (
-                    len(parts) == 3 and parts[:2] == ["/destination", "set"]
+                if (len(parts) == 3 and [cmd_head, sub_head] == ["/source", "add"]) or (
+                    len(parts) == 3 and [cmd_head, sub_head] == ["/destination", "set"]
                 ):
                     try:
                         channel = int(parts[2])
                     except ValueError:
                         raise Invalid("invalid channel ID")
-                    if parts[0] == "/source":
+                    if cmd_head == "/source":
                         await worker.check_source(channel)
                     else:
                         chat = await client.get_chat(channel)
@@ -1227,7 +1264,7 @@ async def main():
                             "expected channel",
                         )
                         await worker.admin(channel, "me")
-                if len(parts) >= 4 and parts[:2] == ["/queue", "resolve"] and parts[3] == "upload":
+                if len(parts) >= 4 and [cmd_head, sub_head] == ["/queue", "resolve"] and parts[3].lower() == "upload":
                     require(
                         5 <= len(parts) <= 14
                         and all(re.fullmatch(r"[1-9][0-9]{0,9}", p) for p in [parts[2], *parts[4:]]),
@@ -1260,7 +1297,7 @@ async def main():
         try:
             reply_banner = (
                 banner_for_command(effective_text)
-                if response_markup is not None or (parts and parts[0].lower().split("@", 1)[0] in ("/start", "/settings", "/queue", "/batch", "/admin", "/login", "/logout", "/filebot", "/update"))
+                if response_markup is not None or (parts and parts[0].lower().split("@", 1)[0] in ("/start", "/settings", "/queue", "/batch", "/admin", "/login", "/logout", "/filebot", "/update", "/watermark", "/watch"))
                 else None
             )
             await notify(
@@ -1640,14 +1677,25 @@ async def main():
                     )
                     if ready:
                         cursors = dict(store.get("watch_cursors", {}))
+                        seen_groups_map = dict(store.get("watch_seen_groups", {}))
                         changed = False
+                        groups_changed = False
                         for src in sorted(cfg.sources):
                             if src >= -1000000000000:
                                 continue
+                            key = str(src)
                             try:
                                 recent = []
                                 async for m in source.get_chat_history(src, limit=10):
                                     recent.append(m)
+                                if (
+                                    key in cursors
+                                    and len(recent) == 10
+                                    and min(m.id for m in recent) > int(cursors[key])
+                                ):
+                                    recent = []
+                                    async for m in source.get_chat_history(src, limit=50):
+                                        recent.append(m)
                             except errors.FloodWait as exc:
                                 sleep_for = max(sleep_for, int(getattr(exc, "value", 30)) + 5)
                                 break
@@ -1657,7 +1705,6 @@ async def main():
                             if not recent:
                                 continue
                             max_id = max(m.id for m in recent)
-                            key = str(src)
                             if key not in cursors:
                                 cursors[key] = max_id
                                 changed = True
@@ -1673,23 +1720,34 @@ async def main():
                                 ),
                                 key=lambda m: m.id,
                             )
-                            seen_groups = set()
+                            seen_groups = list(seen_groups_map.get(key, []))
+                            seen_set = set(seen_groups)
                             ch = abs(src) - 1000000000000
                             links = []
                             for m in new_msgs:
                                 gid = getattr(m, "media_group_id", None)
                                 if gid is not None:
-                                    if gid in seen_groups:
+                                    gkey = str(gid)
+                                    if gkey in seen_set:
                                         continue
-                                    seen_groups.add(gid)
+                                    seen_set.add(gkey)
+                                    seen_groups.append(gkey)
+                                    groups_changed = True
                                 links.append(f"https://t.me/c/{ch}/{m.id}")
+                            if len(seen_groups) > 100:
+                                seen_groups = seen_groups[-100:]
+                            seen_groups_map[key] = seen_groups
                             cursors[key] = max_id
                             changed = True
                             if links:
-                                queued = store.enqueue(links, cfg)
+                                queued = store.enqueue(
+                                    links, cfg, max_links=max(50, len(links))
+                                )
                                 print(f"Watch queued from {src}: {queued}", flush=True)
                         if changed:
                             store.set("watch_cursors", cursors)
+                        if groups_changed:
+                            store.set("watch_seen_groups", seen_groups_map)
             except Exception as exc:  # noqa: BLE001 - keep monitor loop alive
                 print("Watch loop error:", type(exc).__name__, flush=True)
             await asyncio.sleep(sleep_for)

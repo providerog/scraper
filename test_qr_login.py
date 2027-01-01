@@ -204,7 +204,10 @@ class QrDispatcherTests(unittest.IsolatedAsyncioTestCase):
                     done.set()
 
         async def send_photo(bot, chat_id, photo, **kwargs):
-            photos.append((chat_id, photo.read(8)))
+            header = photo.read(8)
+            if header != b"\x89PNG\r\n\x1a\n":
+                raise TypeError("banner ignored in QR test")
+            photos.append((chat_id, header))
 
             async def delete():
                 deletions.append(True)

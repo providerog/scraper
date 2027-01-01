@@ -57,16 +57,19 @@ def apply_text_watermark(image_path, text, position=DEFAULT_POSITION):
             return image_path
 
         font_size = max(16, min(72, int(min(w, h) * 0.045)))
-        font = _load_font(font_size)
-
         overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
         draw = ImageDraw.Draw(overlay)
-        bbox = draw.textbbox((0, 0), text, font=font)
-        tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
-        pad_x = max(10, int(font_size * 0.55))
-        pad_y = max(6, int(font_size * 0.30))
-        box_w = tw + pad_x * 2
-        box_h = th + pad_y * 2
+        while True:
+            font = _load_font(font_size)
+            bbox = draw.textbbox((0, 0), text, font=font)
+            tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+            pad_x = max(6, int(font_size * 0.55))
+            pad_y = max(4, int(font_size * 0.30))
+            box_w = tw + pad_x * 2
+            box_h = th + pad_y * 2
+            if box_w <= w - 12 or font_size <= 10:
+                break
+            font_size = max(10, font_size - 2)
         margin = max(12, int(min(w, h) * 0.03))
 
         if position == "top-left":
@@ -82,7 +85,7 @@ def apply_text_watermark(image_path, text, position=DEFAULT_POSITION):
 
         x0 = max(4, min(x0, w - box_w - 4))
         y0 = max(4, min(y0, h - box_h - 4))
-        x1, y1 = x0 + box_w, y0 + box_h
+        x1, y1 = min(w - 4, x0 + box_w), min(h - 4, y0 + box_h)
         radius = max(6, int(box_h * 0.35))
 
         draw.rounded_rectangle(
@@ -100,6 +103,8 @@ def apply_text_watermark(image_path, text, position=DEFAULT_POSITION):
         suffix = path.suffix.lower()
         if fmt == "PNG" or suffix == ".png":
             merged.save(path, format="PNG", optimize=True)
+        elif fmt == "WEBP" or suffix == ".webp":
+            merged.save(path, format="WEBP", quality=92)
         else:
             merged.convert("RGB").save(path, format="JPEG", quality=92, optimize=True)
     return str(path)

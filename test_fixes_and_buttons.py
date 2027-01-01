@@ -1622,7 +1622,7 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
     async def test_batch_stats_retry_failed_and_watch_command(self):
         from mapping import Invalid
 
-        self.assertEqual(app.BUILD_VERSION, "v2.13")
+        self.assertEqual(app.BUILD_VERSION, "v2.14")
         cmds = {c.command for c in app.bot_commands_menu()}
         self.assertIn("watch", cmds)
         self.assertTrue(app._is_transient_failure("FloodWait (30s)"))
@@ -1685,3 +1685,99 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.store.get("watch_enabled"))
         with self.assertRaises(Invalid):
             app.command(self.store, self.cfg, "/watch maybe")
+
+    async def test_audit_bug_fixes(self):
+        from PIL import Image
+        from watermark import apply_text_watermark
+        from worker import Worker
+
+        # 1. Watermark handles narrow image + long text without crashing and keeps WEBP format.
+        webp_path = Path(self.tmp.name) / "narrow.webp"
+        Image.new("RGB", (100, 120), (30, 60, 90)).save(webp_path, format="WEBP")
+        apply_text_watermark(webp_path, "@" + "A" * 35, "bottom-right")
+        with Image.open(webp_path) as out:
+            self.assertEqual(out.format, "WEBP")
+            self.assertEqual(out.size, (100, 120))
+
+        # 2. retry_failed clears auto_retries budget.
+        app.command(self.store, self.cfg, "/filebot add @ExampleBot -1001234567892", 111)
+        app.command(self.store, self.cfg, "/filebot use @ExampleBot")
+        self.store.enqueue(["https://t.me/c/1234567890/9"], self.cfg)
+        j = self.store.job(1)
+        j["auto_retries"] = 2
+        self.store.save(j, "Failed", "timeout")
+        self.assertEqual(self.store.retry_failed(), 1)
+        self.assertNotIn("auto_retries", self.store.job(1))
+
+        # 3. /queue cancel clears stale paused_reason for the cancelled job.
+        self.store.set("paused_reason", {"kind": "verification", "job_id": 1})
+        app.command(self.store, self.cfg, "/queue cancel")
+        self.assertIsNone(self.store.get("paused_reason"))
+
+        # 4. fetch_from_bot handles PeerIdInvalid on initial history lookup (brand-new bot)
+        #    and _resolve_bot_media re-fetches fresh when cached bot_source was deleted.
+        class FreshBotUser:
+            is_connected = True
+            is_initialized = True
+
+            def __init__(self):
+                self.history_calls = 0
+                self.started = []
+
+            async def get_chat_history(self, target, limit=1):
+                self.history_calls += 1
+                if self.history_calls == 1:
+                    raise errors.PeerIdInvalid()
+                yield types.Message(
+                    id=5,
+                    chat=types.Chat(id=777, type=enums.ChatType.BOT),
+                    photo=Obj(file_id="f-5", file_unique_id="u-5"),
+                    outgoing=False,
+                )
+
+            async def send_message(self, target, text):
+                self.started.append((target, text))
+
+            async def get_messages(self, chat, ids, replies=0):
+                # Cached message was deleted by user -> empty message triggers fresh fetch.
+                return [types.Message(id=ids[0], empty=True)]
+
+        user = FreshBotUser()
+        worker = Worker(Obj(), self.store, self.cfg, Obj(client=user))
+        job = {"id": 2, "bot_source": {"bot": "newbot", "payload": "p1", "chat": 777, "mids": [1]}}
+        with patch("worker.asyncio.sleep", new=AsyncMock()):
+            items, chat = await worker._resolve_bot_media(job, [("newbot", "p1")], has_preview=False)
+        self.assertEqual(chat, 777)
+        self.assertEqual([m.id for m in items], [5])
+        self.assertEqual(user.started, [("newbot", "/start p1")])
+
+        # 5. Worker.write sorts out-of-order sent album before identity check.
+        src, db = -1001234567890, -1001234567892
+        p_src = types.Message(
+            id=1,
+            chat=types.Chat(id=src, type=enums.ChatType.CHANNEL),
+            photo=Obj(file_id="sp", file_unique_id="up"),
+        )
+        v_src = types.Message(
+            id=2,
+            chat=types.Chat(id=src, type=enums.ChatType.CHANNEL),
+            video=Obj(file_id="sv", file_unique_id="uv"),
+        )
+        p_db = types.Message(
+            id=10,
+            chat=types.Chat(id=db, type=enums.ChatType.CHANNEL),
+            photo=Obj(file_id="dp", file_unique_id="up"),
+        )
+        v_db = types.Message(
+            id=11,
+            chat=types.Chat(id=db, type=enums.ChatType.CHANNEL),
+            video=Obj(file_id="dv", file_unique_id="uv"),
+        )
+        self.store.enqueue(["https://t.me/c/1234567890/1"], self.cfg)
+        j2 = self.store.job(2)
+        j2.update(digest="abc", uploads=[], published=[])
+        self.store.save(j2, "Queued")
+        w2 = Worker(Obj(), self.store, self.cfg)
+        with patch("worker.send", new=AsyncMock(return_value=[v_db, p_db])):
+            await w2.write(j2, [p_src, v_src], publish=False, media_only=True)
+        self.assertEqual(j2["uploads"], [10, 11])
