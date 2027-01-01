@@ -126,11 +126,29 @@ class Store:
             "DB messages already belong to an upload receipt",
         )
 
-    def enqueue(self, links, config, *, max_links=50):
-        require(config.dest is not None, "set /destination first")
+    def enqueue(
+        self,
+        links,
+        config,
+        *,
+        max_links=50,
+        bot_override=None,
+        dest_override=None,
+    ):
         require(config.sources, "set /source or send a valid link first")
-        bot = self.get("selected")
+        bot = (
+            bot_override.strip().lstrip("@").lower()
+            if bot_override
+            else self.get("selected")
+        )
         require(bot in self.get("bots", {}), "use /filebot use first")
+        bot_dests = (self.get("bot_dests") or {}).get(bot) or []
+        dest = (
+            dest_override
+            if dest_override is not None
+            else (bot_dests[0] if bot_dests else config.dest)
+        )
+        require(dest is not None, "set /destination or /route bot destination first")
         uid, db = self.get("bots")[bot]
         require(config.bindings.get(bot) == [uid, db], "binding changed")
         require(1 <= len(links) <= max_links, f"send 1–{max_links} links")
@@ -159,7 +177,7 @@ class Store:
                 "bot": bot,
                 "uid": uid,
                 "db": db,
-                "dest": config.dest,
+                "dest": dest,
                 "position": config.position,
                 "uploads": [],
                 "published": [],

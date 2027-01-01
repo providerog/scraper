@@ -15,6 +15,7 @@ Standalone Telegram controller for an owner, authorized admins, and one or more 
 - **Live batch progress card & auto-retry:** Multi-post `/batch` runs edit one button-free live progress message (`[████████░░] done/total`, Published/Failed/Skipped/Uncertain counts) and automatically retry transient failures (up to 2 passes) without manual clicks. `/queue retryfailed` remains available as an optional command.
 - **Auto-monitor mode (ON by default):** Gently polls configured source channels every 45 seconds using the logged-in user session (skipping old history on first sync and deduplicating albums) and automatically queues new posts as they arrive. Toggle anytime with `/watch on|off|status`.
 - **Post scheduler & multi-destination (`/schedule`):** Set posting intervals (e.g. `30m`, `2h`, `1h30m`), quiet hours in IST (e.g. `00:00 06:00` so nothing posts overnight), and extra destination channels with optional per-channel rules. Media is uploaded to Corning DB only once and fanned out automatically when each channel's window opens.
+- **Per-bot routing & interactive bot picker (`/route`):** Map each bot (e.g. `@corning1_bot`, `@meloni_robot`) to its own separate destination channels and optionally bind source channels so `/watch` routes automatically without mixing channels. When 2+ bots are added and you manually send links or `/batch`, the bot asks which bot to scrape for every time (reply `1`/`2`, `@botname`, or tap the inline button).
 - **Crash recovery & upload recovery:** Resumes queued jobs after restarts; interrupted uploads/publishes are marked **Uncertain**. Visible database uploads can be recovered with `/queue resolve JOB_ID upload DB_MESSAGE_ID [...]`.
 - **Self-update from Telegram:** Owner can run `/update` (checks origin `providerog/scraper`, branch `main`, clean tracked state, fast-forward fetch, rebuilds images, waits for healthchecks).
 
@@ -49,6 +50,10 @@ Keep `.env` and `data/` out of Git.
 - `/start` — help summary and inline menu
 - `/settings` — current routes, destination, mode, caption mode, position, watermark, watch status, schedule, filebots, admin count
 - `/watch on|off|status` — auto-monitor configured source channels every 45s (new posts only; requires `/login`)
+- `/route` | `/route list` — show all bot → destination and source → bot routes
+- `/route bot @bot -100DEST1 [-100DEST2 ...]` — assign separate destination channel(s) exclusively to `@bot`
+- `/route bot @bot add|remove -100DEST` | `/route bot @bot clear` — adjust a bot's destination list
+- `/route source -100SOURCE @bot` | `/route source remove -100SOURCE` — auto-route `/watch` posts from a source to `@bot`
 - `/schedule` | `/schedule on|off` — view or toggle the post scheduler
 - `/schedule every 30m` (or `2h`, `1h30m`, `off`) — set global gap between posts
 - `/schedule quiet 00:00 06:00` (or `off`) — pause posting during quiet hours (IST)

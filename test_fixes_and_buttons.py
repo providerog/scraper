@@ -1622,7 +1622,7 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
     async def test_batch_stats_retry_failed_and_watch_command(self):
         from mapping import Invalid
 
-        self.assertEqual(app.BUILD_VERSION, "v2.15")
+        self.assertEqual(app.BUILD_VERSION, "v2.16")
         cmds = {c.command for c in app.bot_commands_menu()}
         self.assertIn("watch", cmds)
         self.assertTrue(app._is_transient_failure("FloodWait (30s)"))
@@ -1938,3 +1938,199 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tg.dest_posts[2][0], extra_later)
         self.assertEqual(tg.dest_posts[2][1], tg.dest_posts[0][1])
         self.assertEqual(self.store.get("scheduled_deliveries", []), [])
+
+    async def test_per_bot_routing_and_bot_picker(self):
+        from mapping import Invalid
+        from worker import Worker
+
+        self.assertIn("route", {c.command for c in app.bot_commands_menu()})
+        src1, src2 = -1001234567890, -1001234567897
+        db1, db2 = -1001234567898, -1001234567899
+        ch1, ch2, ch3, ch4 = -1001234567891, -1001234567894, -1001234567895, -1001234567896
+
+        app.command(self.store, self.cfg, f"/filebot add @CorningBot {db1}", 333)
+        app.command(self.store, self.cfg, f"/filebot add @MeloniBot {db2}", 444)
+        app.command(self.store, self.cfg, "/filebot use @CorningBot")
+
+        # Separate destinations for each bot + source->bot routes
+        out = app.command(self.store, self.cfg, f"/route bot @CorningBot {ch1} {ch2}")
+        self.assertIn(f"@corningbot → {ch1}, {ch2}", out)
+        out = app.command(self.store, self.cfg, f"/route bot @MeloniBot {ch3} {ch4}")
+        self.assertIn(f"@melonibot → {ch3}, {ch4}", out)
+        app.command(self.store, self.cfg, f"/route source {src1} @CorningBot")
+        app.command(self.store, self.cfg, f"/route source {src2} @MeloniBot")
+        self.assertEqual(app.get_source_routes(self.store)[str(src2)], "melonibot")
+
+        # Prompt text + keyboard serialization
+        prompt = app.format_bot_pick_prompt(
+            self.store, self.cfg, ["https://t.me/c/1234567890/1"]
+        )
+        self.assertIn("Kis bot ke liye scrape karna hai?", prompt)
+        self.assertIn("1. @corningbot", prompt)
+        self.assertIn("2. @melonibot", prompt)
+        kb = app.bot_pick_keyboard("abc123", ["corningbot", "melonibot"])
+        await kb.write(None)
+        self.assertEqual(kb.inline_keyboard[0][0].callback_data, "pickbot:abc123:corningbot")
+        self.assertEqual(kb.inline_keyboard[1][0].callback_data, "pickbot:abc123:melonibot")
+
+        # Worker sends @MeloniBot job strictly to ch3 & ch4 (NEVER ch1 or ch2!)
+        class TwoBotTG:
+            def __init__(self):
+                self.db_store = {}
+                self.dest_posts = []
+
+            async def get_chat(self, c):
+                return Obj(id=c, type=enums.ChatType.CHANNEL, has_protected_content=False)
+
+            async def get_chat_member(self, c, u):
+                name = "melonibot" if u == 444 else "corningbot"
+                return Obj(
+                    status=enums.ChatMemberStatus.ADMINISTRATOR,
+                    privileges=Obj(can_post_messages=True),
+                    user=Obj(is_bot=True, id=u, username=name),
+                )
+
+            async def get_messages(self, c, i, replies=0):
+                if c in (src1, src2):
+                    return types.Message(
+                        id=i,
+                        chat=types.Chat(id=c, type=enums.ChatType.CHANNEL),
+                        video=Obj(file_id="v1", file_unique_id="u1"),
+                        caption="old",
+                    )
+                return [self.db_store[k] for k in i]
+
+            async def send_cached_media(self, c, file_id, **kwargs):
+                m = types.Message(
+                    id=70,
+                    chat=types.Chat(id=c, type=enums.ChatType.CHANNEL),
+                    video=Obj(file_id="v1", file_unique_id="u1"),
+                    caption=kwargs.get("caption", ""),
+                )
+                self.db_store[70] = m
+                return m
+
+            async def send_message(self, c, text, **kwargs):
+                self.dest_posts.append((c, text))
+                return types.Message(
+                    id=100 + len(self.dest_posts),
+                    chat=types.Chat(id=c, type=enums.ChatType.CHANNEL),
+                    text=text,
+                )
+
+        self.store.enqueue(
+            [f"https://t.me/c/{abs(src2) - 1000000000000}/5"],
+            self.cfg,
+            bot_override="melonibot",
+        )
+        tg = TwoBotTG()
+        w = Worker(tg, self.store, self.cfg)
+        res = await w.tick()
+        self.assertIn("Published", res)
+        self.assertEqual([c for c, _ in tg.dest_posts], [ch3, ch4])
+        self.assertTrue(all("melonibot" in t for _, t in tg.dest_posts))
+
+        # Removing @MeloniBot clears its bot_dests and source_routes entries.
+        app.command(self.store, self.cfg, "/filebot remove @MeloniBot")
+        self.assertNotIn("melonibot", app.get_bot_dests(self.store))
+        self.assertNotIn(str(src2), app.get_source_routes(self.store))
+        with self.assertRaises(Invalid):
+            app.command(self.store, self.cfg, f"/route source {src2} @MeloniBot")
+
+    async def test_dispatcher_multi_bot_picker_prompt_and_reply(self):
+        class SyntheticMessage:
+            def __init__(self, user_id, text):
+                self.user_id = user_id
+                self.text = text
+
+        sends = []
+        done = asyncio.Event()
+
+        async def start(client):
+            client.is_connected = True
+            client.skip_updates = True
+            client.me = types.User(id=20, first_name="Bot", is_bot=True, username="CtrlBot")
+
+            async def parse(update, users, chats):
+                return types.Message(
+                    id=1,
+                    chat=types.Chat(id=update.user_id, type=enums.ChatType.PRIVATE),
+                    from_user=types.User(id=update.user_id, first_name="Owner"),
+                    text=update.text,
+                    outgoing=False,
+                ), handlers.MessageHandler
+
+            client.dispatcher.update_parsers[SyntheticMessage] = parse
+            await client.dispatcher.start()
+            client.dispatcher.updates_queue.put_nowait(
+                (SyntheticMessage(1, "https://t.me/c/1234567890/42"), {}, {})
+            )
+            await asyncio.sleep(0.08)
+            client.dispatcher.updates_queue.put_nowait((SyntheticMessage(1, "2"), {}, {}))
+            return client
+
+        async def stop(client):
+            client.is_connected = False
+            await client.dispatcher.stop()
+
+        async def fake_send(client, chat_id, text, **kwargs):
+            sends.append((chat_id, text, kwargs.get("reply_markup")))
+            if len(sends) >= 3:
+                done.set()
+
+        async def fake_idle():
+            await asyncio.wait_for(done.wait(), timeout=5)
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(str(Path(directory) / "queue.sqlite"))
+            store.set(
+                "bots",
+                {
+                    "corningbot": [111, -1001234567892],
+                    "melonibot": [222, -1001234567893],
+                },
+            )
+            store.set("selected", "corningbot")
+            store.set("bot_dests", {"corningbot": [-1001234567891], "melonibot": [-1001234567895]})
+            store.set("paused", True)
+            store.set(
+                "routes",
+                {
+                    "sources": [-1001234567890],
+                    "dest": -1001234567891,
+                    "bindings": {
+                        "corningbot": [111, -1001234567892],
+                        "melonibot": [222, -1001234567893],
+                    },
+                    "position": "after",
+                },
+            )
+            store.sql.close()
+            env = {
+                "API_ID": "123",
+                "API_HASH": "synthetic",
+                "BOT_TOKEN": "synthetic",
+                "OWNER_ID": "1",
+                "DATA_DIR": directory,
+            }
+            with (
+                patch.dict(os.environ, env, clear=True),
+                patch.object(Client, "start", start),
+                patch.object(Client, "stop", stop),
+                patch.object(Client, "send_message", fake_send),
+                patch.object(app, "idle", fake_idle),
+            ):
+                await app.main()
+
+            check_store = Store(str(Path(directory) / "queue.sqlite"))
+            self.addCleanup(check_store.sql.close)
+            j = check_store.job(1)
+            self.assertEqual(j["bot"], "melonibot")
+            self.assertEqual(j["dest"], -1001234567895)
+
+        replies = [m for m in sends if "Bot restarted and is now online" not in m[1]]
+        self.assertEqual(len(replies), 2)
+        self.assertIn("Kis bot ke liye scrape karna hai?", replies[0][1])
+        self.assertIsInstance(replies[0][2], types.InlineKeyboardMarkup)
+        self.assertIn("@melonibot", replies[1][1])
+        self.assertIn("-1001234567895", replies[1][1])

@@ -104,8 +104,10 @@ class Worker:
         return member.user
 
     async def check(self, j):
+        bot_dests = (self.store.get("bot_dests") or {}).get(j["bot"]) or []
+        dest_allowed = j["dest"] == self.cfg.dest or j["dest"] in bot_dests
         require(
-            j["src"] in self.cfg.sources and j["dest"] == self.cfg.dest,
+            j["src"] in self.cfg.sources and dest_allowed,
             "route disabled",
         )
         require(
@@ -669,7 +671,16 @@ class Worker:
             j.update(token=token, link=url)
         if j.get("approved") or mode == "auto":
             sched = normalize_schedule(self.store.get("schedule"))
-            targets = effective_targets(j["dest"], sched) if sched["enabled"] else [j["dest"]]
+            per_bot_dests = (self.store.get("bot_dests") or {}).get(j["bot"]) or []
+            if per_bot_dests:
+                ds = sched.get("dest_settings", {})
+                targets = (
+                    [d for d in per_bot_dests if ds.get(str(d), {}).get("enabled", True)]
+                    if sched["enabled"]
+                    else list(per_bot_dests)
+                )
+            else:
+                targets = effective_targets(j["dest"], sched) if sched["enabled"] else [j["dest"]]
             primary_enabled = j["dest"] in targets
             if primary_enabled:
                 await self.write(

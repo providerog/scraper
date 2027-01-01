@@ -32,7 +32,7 @@ from watermark import DEFAULT_POSITION, DEFAULT_TEXT, POSITIONS, normalize_confi
 from worker import Worker, summary
 
 IST = timezone(timedelta(hours=5, minutes=30))
-BUILD_VERSION = "v2.15"
+BUILD_VERSION = "v2.16"
 OWNER_ONLY_COMMANDS = {"/login", "/logout", "/admin", "/update"}
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 BANNER_TITLES = {
@@ -45,7 +45,7 @@ BANNER_TITLES = {
 _UI_DIVIDER = "<code>━━━━━━━━━━━━━━━━━━━━</code>"
 _UI_CMD_RE = re.compile(r"(?<![\w/])(/[a-z]{2,15})\b")
 _UI_LABEL_RE = re.compile(
-    r"^(Build|Time|User session|Mode|Caption|Position|Watermark|Watch|Schedule|Interval|Quiet hours|Channels|Batch progress|Published|Failed IDs|Queue|Sources|Destination|Filebot|Filebots|Admins|Status|Selected|Running|Paused|Bot restarted and is now online|Auto-added source\(s\))(?=:|\s|\(|$)",
+    r"^(Build|Time|User session|Mode|Caption|Position|Watermark|Watch|Schedule|Interval|Quiet hours|Channels|Routes|Bot routes|Source routes|Batch progress|Published|Failed IDs|Queue|Sources|Destination|Filebot|Filebots|Admins|Status|Selected|Running|Paused|Bot restarted and is now online|Auto-added source\(s\))(?=:|\s|\(|$)",
 )
 
 
@@ -57,7 +57,7 @@ def banner_for_command(text):
     cmd = parts[0].lower().split("@", 1)[0]
     if cmd == "/start":
         return "home"
-    if cmd in ("/settings", "/source", "/destination", "/position", "/mode", "/caption", "/watermark", "/watch", "/schedule"):
+    if cmd in ("/settings", "/source", "/destination", "/position", "/mode", "/caption", "/watermark", "/watch", "/schedule", "/route"):
         return "settings"
     if cmd in ("/queue", "/batch"):
         return "queue"
@@ -346,6 +346,7 @@ def bot_commands_menu():
         types.BotCommand("batch", "Queue a range of posts (first last)"),
         types.BotCommand("watch", "Auto-monitor sources (on/off/status)"),
         types.BotCommand("schedule", "Post interval, quiet hours, multi-channel"),
+        types.BotCommand("route", "Map each bot & source to its channels"),
         types.BotCommand("settings", "Show routes and settings"),
         types.BotCommand("queue", "View active queue"),
         types.BotCommand("mode", "Switch auto or preview mode"),
@@ -360,6 +361,93 @@ def bot_commands_menu():
         types.BotCommand("admin", "Manage authorized admins (owner)"),
         types.BotCommand("update", "Update deployment from GitHub (owner)"),
     ]
+
+
+def get_bot_dests(store):
+    raw = store.get("bot_dests") or {}
+    out = {}
+    if isinstance(raw, dict):
+        for name, cids in raw.items():
+            if not isinstance(cids, list):
+                continue
+            clean = []
+            for c in cids:
+                if isinstance(c, int) and c < -(10**12) and c not in clean:
+                    clean.append(c)
+            if clean:
+                out[str(name).lstrip("@").lower()] = clean
+    return out
+
+
+def get_source_routes(store):
+    raw = store.get("source_routes") or {}
+    out = {}
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            if isinstance(v, str) and v.strip():
+                out[str(k)] = v.strip().lstrip("@").lower()
+    return out
+
+
+def format_routes_status(store, cfg):
+    bots = store.get("bots", {})
+    bot_dests = get_bot_dests(store)
+    src_routes = get_source_routes(store)
+    lines = ["Bot routes:"]
+    if bots:
+        for b in sorted(bots):
+            dests = bot_dests.get(b)
+            if dests:
+                label = ", ".join(map(str, dests))
+            elif cfg.dest is not None:
+                label = f"{cfg.dest} (default)"
+            else:
+                label = "not set"
+            lines.append(f"• @{b} → {label}")
+    else:
+        lines.append("• No bots added")
+    lines.append("Source routes:")
+    if src_routes:
+        for src_id, b in sorted(src_routes.items()):
+            lines.append(f"• {src_id} → @{b}")
+    else:
+        lines.append("• None (uses default bot)")
+    lines.extend(
+        [
+            "/route bot @bot -100DEST1 [-100DEST2 ...]",
+            "/route bot @bot add|remove -100DEST | clear",
+            "/route source -100SOURCE @bot",
+            "/route source remove -100SOURCE",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def format_bot_pick_prompt(store, cfg, links):
+    bots = sorted(store.get("bots", {}))
+    bot_dests = get_bot_dests(store)
+    lines = [
+        f"Kis bot ke liye scrape karna hai? ({len(links)} post(s))",
+        "Reply with number or @bot (or /cancel):",
+    ]
+    for idx, b in enumerate(bots, 1):
+        dests = bot_dests.get(b)
+        dest_label = (
+            ", ".join(map(str, dests))
+            if dests
+            else (f"{cfg.dest} (default)" if cfg.dest is not None else "no dest set")
+        )
+        lines.append(f"{idx}. @{b} → {dest_label}")
+    return "\n".join(lines)
+
+
+def bot_pick_keyboard(pick_id, bot_names):
+    rows = [
+        [types.InlineKeyboardButton(f"@{b}", callback_data=f"pickbot:{pick_id}:{b}")]
+        for b in bot_names
+    ]
+    rows.append([types.InlineKeyboardButton("✕ ᴄᴀɴᴄᴇʟ", callback_data=f"pickbot:{pick_id}:cancel")])
+    return types.InlineKeyboardMarkup(rows)
 
 
 def get_admins(store):
@@ -529,8 +617,96 @@ def command(store, cfg, text, resolved_bot=None, actor_id=None):
     if cmd == "/start":
         return (
             "/login • /login qr • /logout • /settings • /source • /destination • "
-            "/position • /mode • /caption • /watermark • /watch • /schedule • /filebot • /queue • /batch • /admin • /update\n"
+            "/position • /mode • /caption • /watermark • /watch • /schedule • /route • /filebot • /queue • /batch • /admin • /update\n"
             "Send private post links directly (auto-publishes without confirm) or use /batch <first_link> <last_link>."
+        )
+    if cmd == "/route":
+        if not args or args[0].lower() in ("list", "status"):
+            return format_routes_status(store, cfg)
+        sub = args[0].lower()
+        bots = store.get("bots", {})
+        if sub == "bot":
+            require(len(args) >= 2, "Use /route bot @bot -100DEST1 [-100DEST2 ...]")
+            bname = args[1].lstrip("@").lower()
+            require(bname in bots, f"unknown bot @{bname}; add it with /filebot add first")
+            bot_dests = get_bot_dests(store)
+            if len(args) == 2:
+                return format_routes_status(store, cfg)
+            mode_arg = args[2].lower()
+            if mode_arg == "clear":
+                bot_dests.pop(bname, None)
+                store.set("bot_dests", bot_dests)
+                return format_routes_status(store, cfg)
+            reserved = set(cfg.sources) | {db for _, db in cfg.bindings.values()}
+            if mode_arg in ("add", "remove"):
+                require(len(args) == 4, f"Use /route bot @{bname} {mode_arg} -100DEST")
+                try:
+                    cid = int(args[3])
+                except ValueError:
+                    raise Invalid("invalid channel ID")
+                require(cid < -(10**12), "expected channel ID starting with -100")
+                cur = list(bot_dests.get(bname, []))
+                if mode_arg == "add":
+                    require(
+                        cid not in reserved,
+                        "destination channel conflicts with source or database channel",
+                    )
+                    if cid not in cur:
+                        cur.append(cid)
+                    bot_dests[bname] = cur
+                else:
+                    require(cid in cur, "channel is not in this bot's routes")
+                    cur.remove(cid)
+                    if cur:
+                        bot_dests[bname] = cur
+                    else:
+                        bot_dests.pop(bname, None)
+                store.set("bot_dests", bot_dests)
+                return format_routes_status(store, cfg)
+            new_dests = []
+            for raw_id in args[2:]:
+                try:
+                    cid = int(raw_id)
+                except ValueError:
+                    raise Invalid("invalid channel ID")
+                require(cid < -(10**12), "expected channel ID starting with -100")
+                require(
+                    cid not in reserved,
+                    "destination channel conflicts with source or database channel",
+                )
+                if cid not in new_dests:
+                    new_dests.append(cid)
+            bot_dests[bname] = new_dests
+            store.set("bot_dests", bot_dests)
+            return format_routes_status(store, cfg)
+        if sub == "source":
+            require(len(args) == 3, "Use /route source -100SOURCE @bot or /route source remove -100SOURCE")
+            src_routes = get_source_routes(store)
+            if args[1].lower() == "remove":
+                try:
+                    src_id = int(args[2])
+                except ValueError:
+                    raise Invalid("invalid source channel ID")
+                require(str(src_id) in src_routes, "unknown source route")
+                src_routes.pop(str(src_id), None)
+                store.set("source_routes", src_routes)
+                return format_routes_status(store, cfg)
+            try:
+                src_id = int(args[1])
+            except ValueError:
+                raise Invalid("invalid source channel ID")
+            require(src_id < -(10**12), "expected channel ID starting with -100")
+            bname = args[2].lstrip("@").lower()
+            require(bname in bots, f"unknown bot @{bname}; add it with /filebot add first")
+            reserved = {db for _, db in cfg.bindings.values()}
+            require(src_id not in reserved, "source channel conflicts with database channel")
+            if src_id not in cfg.sources:
+                set_routes(store, cfg, sources=sorted(cfg.sources | {src_id}))
+            src_routes[str(src_id)] = bname
+            store.set("source_routes", src_routes)
+            return format_routes_status(store, cfg)
+        raise Invalid(
+            "Use /route, /route bot @bot -100DEST..., /route source -100SRC @bot, or /route source remove -100SRC"
         )
     if cmd == "/schedule":
         sched = normalize_schedule(store.get("schedule"))
@@ -772,6 +948,7 @@ def command(store, cfg, text, resolved_bot=None, actor_id=None):
             f"Mode: {mode} • Caption: {caption_mode} • Position: {cfg.position}\n"
             f"Watermark: {wm_label} • Watch: {watch_label}\n"
             f"Schedule: {sched_label}\n"
+            f"Routes: {len(get_bot_dests(store))} bot • {len(get_source_routes(store))} source\n"
             f"Admins: {len(get_admins(store))}\n"
             + command(store, cfg, "/filebot list")
             + "\n/source add|remove -100CHANNEL_ID (or just send a post link)"
@@ -780,6 +957,7 @@ def command(store, cfg, text, resolved_bot=None, actor_id=None):
             "\n/watermark @FreeDish1 | pos bottom-right | on|off"
             "\n/watch on|off|status"
             "\n/schedule every 30m | quiet 00:00 06:00 | dest add -100ID"
+            "\n/route bot @bot -100DEST... | source -100SRC @bot"
             "\n/admin add|remove USER_ID"
         )
     if cmd == "/source":
@@ -908,6 +1086,14 @@ def command(store, cfg, text, resolved_bot=None, actor_id=None):
             store.set("bots", bots)
             if name == selected:
                 store.set("selected", None)
+            bot_dests = get_bot_dests(store)
+            if name in bot_dests:
+                bot_dests.pop(name, None)
+                store.set("bot_dests", bot_dests)
+            src_routes = get_source_routes(store)
+            new_src_routes = {k: v for k, v in src_routes.items() if v != name}
+            if len(new_src_routes) != len(src_routes):
+                store.set("source_routes", new_src_routes)
             if name in cfg.bindings:
                 new_bindings = dict(cfg.bindings)
                 del new_bindings[name]
@@ -1343,23 +1529,89 @@ async def main():
                 if response is not None:
                     await notify(response, chat_id=actor)
                     return
+                pending_picks = dict(store.get("pending_bot_pick") or {})
+                actor_key = str(actor)
+                pending = pending_picks.get(actor_key)
+                if pending and time.time() - float(pending.get("created_at", 0)) > 600:
+                    pending_picks.pop(actor_key, None)
+                    store.set("pending_bot_pick", pending_picks)
+                    pending = None
+
+                cmd_head = parts[0].lower().split("@", 1)[0] if parts else ""
+                sub_head = parts[1].lower() if len(parts) > 1 else ""
+
+                if pending and (not effective_text.strip().startswith("/") or cmd_head == "/cancel"):
+                    if cmd_head == "/cancel":
+                        pending_picks.pop(actor_key, None)
+                        store.set("pending_bot_pick", pending_picks)
+                        await notify("Cancelled bot selection.", chat_id=actor)
+                        return
+                    bots_list = sorted(store.get("bots", {}))
+                    choice_raw = effective_text.strip()
+                    picked_bot = None
+                    if choice_raw.isdigit():
+                        idx = int(choice_raw) - 1
+                        if 0 <= idx < len(bots_list):
+                            picked_bot = bots_list[idx]
+                    else:
+                        candidate = choice_raw.lstrip("@").lower()
+                        if candidate in bots_list:
+                            picked_bot = candidate
+                    if picked_bot:
+                        links_to_queue = pending["links"]
+                        is_batch_pick = bool(pending.get("is_batch"))
+                        sources_in_links = source_ids_from_links(links_to_queue)
+                        if sources_in_links:
+                            reserved = {*(db for _, db in cfg.bindings.values())}
+                            new_sources = [s for s in sources_in_links if s not in cfg.sources]
+                            for src in new_sources:
+                                require(
+                                    src not in reserved,
+                                    "source channel conflicts with database channel",
+                                )
+                                await worker.check_source(src)
+                            if new_sources:
+                                set_routes(
+                                    store,
+                                    cfg,
+                                    sources=sorted(cfg.sources | set(new_sources)),
+                                )
+                                auto_added = new_sources
+                        pending_picks.pop(actor_key, None)
+                        store.set("pending_bot_pick", pending_picks)
+                        queued = store.enqueue(
+                            links_to_queue,
+                            cfg,
+                            max_links=500 if is_batch_pick else 50,
+                            bot_override=picked_bot,
+                        )
+                        p_dests = get_bot_dests(store).get(picked_bot) or (
+                            [cfg.dest] if cfg.dest is not None else []
+                        )
+                        msg = f"Bot: @{picked_bot} → {', '.join(map(str, p_dests))}\n{queued}"
+                        if auto_added:
+                            msg += "\nAuto-added source(s): " + ", ".join(map(str, auto_added))
+                        await notify(msg, chat_id=actor, banner="queue")
+                        return
+                    raise Invalid(
+                        "Invalid choice. Reply with bot number (1, 2, ...), @botname, or /cancel."
+                    )
+
                 auto_links = (
                     parts[1:]
-                    if parts
-                    and parts[0].lower().split("@", 1)[0] == "/batch"
-                    and len(parts) == 3
+                    if cmd_head == "/batch" and len(parts) == 3
                     else parts
                     if parts and not parts[0].startswith("/") and 1 <= len(parts) <= 50
                     else None
                 )
-                if (
-                    auto_links
-                    and cfg.dest is not None
-                    and store.get("selected") in store.get("bots", {})
-                ):
+                bots_map = store.get("bots", {})
+                has_any_dest = cfg.dest is not None or bool(get_bot_dests(store))
+                if auto_links and has_any_dest and bots_map:
                     sources_in_links = source_ids_from_links(auto_links)
                     if sources_in_links:
-                        reserved = {cfg.dest, *(db for _, db in cfg.bindings.values())}
+                        reserved = {*(db for _, db in cfg.bindings.values())}
+                        if len(bots_map) < 2 and cfg.dest is not None:
+                            reserved.add(cfg.dest)
                         new_sources = [s for s in sources_in_links if s not in cfg.sources]
                         for src in new_sources:
                             require(
@@ -1374,8 +1626,38 @@ async def main():
                                 sources=sorted(cfg.sources | set(new_sources)),
                             )
                             auto_added = new_sources
-                cmd_head = parts[0].lower().split("@", 1)[0] if parts else ""
-                sub_head = parts[1].lower() if len(parts) > 1 else ""
+                    if len(bots_map) >= 2:
+                        if cmd_head == "/batch":
+                            links_to_queue = expand_batch_links(parts[1], parts[2])
+                            is_batch_pick = True
+                        else:
+                            if not all(LINK.fullmatch(tok) for tok in auto_links):
+                                links_to_queue = None
+                            else:
+                                links_to_queue = list(auto_links)
+                                is_batch_pick = False
+                        if links_to_queue:
+                            pick_id = uuid.uuid4().hex[:10]
+                            pending_picks[actor_key] = {
+                                "id": pick_id,
+                                "links": links_to_queue,
+                                "is_batch": is_batch_pick,
+                                "created_at": time.time(),
+                            }
+                            store.set("pending_bot_pick", pending_picks)
+                            prompt_text = format_bot_pick_prompt(store, cfg, links_to_queue)
+                            if auto_added:
+                                prompt_text += "\nAuto-added source(s): " + ", ".join(
+                                    map(str, auto_added)
+                                )
+                            await notify(
+                                prompt_text,
+                                reply_markup=bot_pick_keyboard(pick_id, sorted(bots_map)),
+                                chat_id=actor,
+                                banner="queue",
+                            )
+                            return
+
                 if cmd_head == "/filebot" and sub_head == "add" and len(parts) in (4, 5):
                     bot = await client.get_users(parts[2].lstrip("@"))
                     require(
@@ -1430,6 +1712,32 @@ async def main():
                         "expected channel",
                     )
                     await worker.admin(extra_ch, "me")
+                if cmd_head == "/route" and sub_head == "bot" and len(parts) >= 4:
+                    mode_tok = parts[3].lower()
+                    ch_tokens = (
+                        [parts[4]]
+                        if mode_tok == "add" and len(parts) == 5
+                        else parts[3:]
+                        if mode_tok not in ("add", "remove", "clear")
+                        else []
+                    )
+                    for raw_cid in ch_tokens:
+                        try:
+                            r_cid = int(raw_cid)
+                        except ValueError:
+                            raise Invalid("invalid channel ID")
+                        r_chat = await client.get_chat(r_cid)
+                        require(
+                            r_chat.type == enums.ChatType.CHANNEL and r_chat.id == r_cid,
+                            "expected channel",
+                        )
+                        await worker.admin(r_cid, "me")
+                if cmd_head == "/route" and sub_head == "source" and len(parts) == 4 and parts[2].lower() != "remove":
+                    try:
+                        s_cid = int(parts[2])
+                    except ValueError:
+                        raise Invalid("invalid source channel ID")
+                    await worker.check_source(s_cid)
                 if len(parts) >= 4 and [cmd_head, sub_head] == ["/queue", "resolve"] and parts[3].lower() == "upload":
                     require(
                         5 <= len(parts) <= 14
@@ -1463,7 +1771,7 @@ async def main():
         try:
             reply_banner = (
                 banner_for_command(effective_text)
-                if response_markup is not None or (parts and parts[0].lower().split("@", 1)[0] in ("/start", "/settings", "/queue", "/batch", "/admin", "/login", "/logout", "/filebot", "/update", "/watermark", "/watch", "/schedule"))
+                if response_markup is not None or (parts and parts[0].lower().split("@", 1)[0] in ("/start", "/settings", "/queue", "/batch", "/admin", "/login", "/logout", "/filebot", "/update", "/watermark", "/watch", "/schedule", "/route"))
                 else None
             )
             await notify(
@@ -1496,6 +1804,41 @@ async def main():
                     await edit_panel(
                         query, response, menu_keyboard(is_owner=is_owner), banner="home"
                     )
+                elif data.startswith("pickbot:"):
+                    seg = data.split(":", 2)
+                    require(len(seg) == 3, "invalid bot choice")
+                    _, pick_id, choice = seg
+                    pending_picks = dict(store.get("pending_bot_pick") or {})
+                    actor_key = str(actor)
+                    pending = pending_picks.get(actor_key)
+                    require(
+                        pending and pending.get("id") == pick_id,
+                        "Bot prompt expired; resend the link.",
+                    )
+                    if choice == "cancel":
+                        pending_picks.pop(actor_key, None)
+                        store.set("pending_bot_pick", pending_picks)
+                        await query.answer("Cancelled")
+                        await edit_panel(query, "Cancelled bot selection.", banner="queue")
+                    else:
+                        require(choice in store.get("bots", {}), "unknown bot")
+                        pending_picks.pop(actor_key, None)
+                        store.set("pending_bot_pick", pending_picks)
+                        queued = store.enqueue(
+                            pending["links"],
+                            cfg,
+                            max_links=500 if pending.get("is_batch") else 50,
+                            bot_override=choice,
+                        )
+                        p_dests = get_bot_dests(store).get(choice) or (
+                            [cfg.dest] if cfg.dest is not None else []
+                        )
+                        await query.answer(f"Queued for @{choice}")
+                        await edit_panel(
+                            query,
+                            f"Bot: @{choice} → {', '.join(map(str, p_dests))}\n{queued}",
+                            banner="queue",
+                        )
                 elif data == "batch:help":
                     await query.answer(
                         "Use /batch <first_link> <last_link> (max 500 posts)",
@@ -1741,9 +2084,11 @@ async def main():
                                 if primary_on:
                                     can_run, _, _ = check_schedule_gate(sched, p_dest)
                                 else:
+                                    per_bot = get_bot_dests(store).get(active_before[0]["bot"])
+                                    extra_pool = per_bot if per_bot else sched.get("dests", [])
                                     extras = [
                                         d
-                                        for d in sched.get("dests", [])
+                                        for d in extra_pool
                                         if d != p_dest and ds.get(str(d), {}).get("enabled", True)
                                     ]
                                     can_run = any(
@@ -1854,12 +2199,17 @@ async def main():
                 async with operation_lock:
                     update = store.get("update", {})
                     source = worker.source_client()
+                    bots_map = store.get("bots", {})
+                    bot_dests_map = get_bot_dests(store)
+                    src_routes = get_source_routes(store)
+                    has_dest = cfg.dest is not None or bool(bot_dests_map)
+                    has_bot = store.get("selected") in bots_map or bool(src_routes)
                     ready = (
                         bool(store.get("watch_enabled"))
                         and not store.get("paused")
                         and update.get("state") not in ("requested", "running", "replacing")
-                        and cfg.dest is not None
-                        and store.get("selected") in store.get("bots", {})
+                        and has_dest
+                        and has_bot
                         and source is not client
                         and bool(cfg.sources)
                     )
@@ -1872,6 +2222,19 @@ async def main():
                             if src >= -1000000000000:
                                 continue
                             key = str(src)
+                            target_bot = src_routes.get(key)
+                            if target_bot and target_bot not in bots_map:
+                                target_bot = None
+                            effective_bot = target_bot or store.get("selected")
+                            if effective_bot not in bots_map:
+                                continue
+                            effective_dest = (
+                                bot_dests_map[effective_bot][0]
+                                if bot_dests_map.get(effective_bot)
+                                else cfg.dest
+                            )
+                            if effective_dest is None:
+                                continue
                             try:
                                 recent = []
                                 async for m in source.get_chat_history(src, limit=10):
@@ -1929,9 +2292,15 @@ async def main():
                             changed = True
                             if links:
                                 queued = store.enqueue(
-                                    links, cfg, max_links=max(50, len(links))
+                                    links,
+                                    cfg,
+                                    max_links=max(50, len(links)),
+                                    bot_override=effective_bot,
                                 )
-                                print(f"Watch queued from {src}: {queued}", flush=True)
+                                print(
+                                    f"Watch queued from {src} (@{effective_bot}): {queued}",
+                                    flush=True,
+                                )
                         if changed:
                             store.set("watch_cursors", cursors)
                         if groups_changed:
