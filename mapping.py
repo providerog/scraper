@@ -489,8 +489,39 @@ def replace_links_in_caption(
     return text, entities
 
 
+def format_quoted_link_post(link, channel_title=None):
+    """Return (text, entities) placing channel title and 'Here is the link:' + link in quote blocks."""
+    title = (channel_title or "").strip()[:128]
+    if not title:
+        return link, []
+    link_block = f"Here is the link:\n{link}"
+    text = f"{title}\n\n{link_block}"
+    title_len = _utf16_len(title)
+    sep_len = _utf16_len("\n\n")
+    link_block_len = _utf16_len(link_block)
+    entities = [
+        types.MessageEntity(
+            type=enums.MessageEntityType.BLOCKQUOTE,
+            offset=0,
+            length=title_len,
+        ),
+        types.MessageEntity(
+            type=enums.MessageEntityType.BLOCKQUOTE,
+            offset=title_len + sep_len,
+            length=link_block_len,
+        ),
+    ]
+    return text, entities
+
+
 def ready_post_parts(
-    messages, link, position="after", *, max_len=2048, link_only=False
+    messages,
+    link,
+    position="after",
+    *,
+    max_len=2048,
+    link_only=False,
+    channel_title=None,
 ):
     """Prepare (index, text, entities, markup) for a ready-made post with ?start= links replaced or link-only."""
     index = next(
@@ -502,7 +533,8 @@ def ready_post_parts(
         0,
     )
     if link_only:
-        return index, link, [], None
+        text, entities = format_quoted_link_post(link, channel_title)
+        return index, text, entities, None
     markup, btn_replaced = replace_links_in_buttons(messages[index], link)
     if not btn_replaced and len(messages) == 1:
         markup, btn_replaced = replace_links_in_buttons(messages[0], link)
@@ -517,11 +549,23 @@ def ready_post_parts(
 
 
 async def send_text_post(
-    client, chat, messages, link, position="after", *, link_only=False
+    client,
+    chat,
+    messages,
+    link,
+    position="after",
+    *,
+    link_only=False,
+    channel_title=None,
 ):
-    """Send a text-only post to destination with old caption/button links replaced or strictly link-only."""
+    """Send a text-only post to destination with old caption/button links replaced or quoted link-only."""
     _, text, entities, markup = ready_post_parts(
-        messages, link, position, max_len=4096, link_only=link_only
+        messages,
+        link,
+        position,
+        max_len=4096,
+        link_only=link_only,
+        channel_title=channel_title,
     )
     kwargs = {
         "parse_mode": enums.ParseMode.DISABLED,
@@ -543,10 +587,16 @@ async def send_ready_post(
     *,
     allow_source_protected=False,
     link_only=False,
+    channel_title=None,
 ):
-    """Send the source post's preview media with only the new Corning link (or replaced ?start= links)."""
+    """Send the source post's preview media with quoted channel name + link (or replaced ?start= links)."""
     index, text, entities, markup = ready_post_parts(
-        messages, link, position, max_len=2048, link_only=link_only
+        messages,
+        link,
+        position,
+        max_len=2048,
+        link_only=link_only,
+        channel_title=channel_title,
     )
     parts = []
     for i, m in enumerate(messages):
@@ -584,11 +634,17 @@ async def send(
     allow_source_protected=False,
     link_only=False,
     media_only=False,
+    channel_title=None,
 ):
     source_media = media_messages is None
     media_messages = messages if media_messages is None else media_messages
     require(len(media_messages) == len(messages), "media count mismatch")
     index = next((i for i, m in enumerate(messages) if m.caption), 0)
+    quoted_text, quoted_entities = (
+        format_quoted_link_post(link, channel_title)
+        if link_only and not media_only
+        else (link, [])
+    )
     entries = []
     for i, m in enumerate(messages):
         kind, _ = media(m, allow_protected=allow_source_protected)
@@ -605,8 +661,8 @@ async def send(
             markup = None
         elif link_only:
             fields = {
-                "caption": link if i == 0 else "",
-                "caption_entities": [],
+                "caption": quoted_text if i == 0 else "",
+                "caption_entities": [copy(e) for e in quoted_entities] if i == 0 else [],
                 "parse_mode": enums.ParseMode.DISABLED,
             }
             markup = None

@@ -32,7 +32,7 @@ from watermark import DEFAULT_POSITION, DEFAULT_TEXT, POSITIONS, normalize_confi
 from worker import Worker, summary
 
 IST = timezone(timedelta(hours=5, minutes=30))
-BUILD_VERSION = "v2.16"
+BUILD_VERSION = "v2.17"
 OWNER_ONLY_COMMANDS = {"/login", "/logout", "/admin", "/update"}
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 BANNER_TITLES = {

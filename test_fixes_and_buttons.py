@@ -1622,7 +1622,7 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
     async def test_batch_stats_retry_failed_and_watch_command(self):
         from mapping import Invalid
 
-        self.assertEqual(app.BUILD_VERSION, "v2.16")
+        self.assertEqual(app.BUILD_VERSION, "v2.17")
         cmds = {c.command for c in app.bot_commands_menu()}
         self.assertIn("watch", cmds)
         self.assertTrue(app._is_transient_failure("FloodWait (30s)"))
@@ -2134,3 +2134,89 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(replies[0][2], types.InlineKeyboardMarkup)
         self.assertIn("@melonibot", replies[1][1])
         self.assertIn("-1001234567895", replies[1][1])
+
+    async def test_quoted_channel_title_and_link_format(self):
+        from mapping import format_quoted_link_post
+        from worker import Worker
+
+        link = "https://t.me/Corning1_bot?start=Z2V0LTExMQ"
+        title = "Movies Hub 🔥"
+        text, ents = format_quoted_link_post(link, title)
+        self.assertEqual(text, f"{title}\n\nHere is the link:\n{link}")
+        self.assertEqual(len(ents), 2)
+        self.assertTrue(all(e.type == enums.MessageEntityType.BLOCKQUOTE for e in ents))
+        u16 = text.encode("utf-16-le")
+        self.assertEqual(
+            u16[ents[0].offset * 2 : (ents[0].offset + ents[0].length) * 2].decode("utf-16-le"),
+            title,
+        )
+        self.assertEqual(
+            u16[ents[1].offset * 2 : (ents[1].offset + ents[1].length) * 2].decode("utf-16-le"),
+            f"Here is the link:\n{link}",
+        )
+
+        # Multi-channel fan-out uses EACH destination channel's own title!
+        src, dest, db = -1001234567890, -1001234567891, -1001234567892
+        extra = -1001234567895
+        titles = {dest: "Main Channel 🔥", extra: "Backup Vault", db: "DB"}
+        app.command(self.store, self.cfg, f"/filebot add @ExampleBot {db}", 111)
+        app.command(self.store, self.cfg, "/filebot use @ExampleBot")
+        app.command(self.store, self.cfg, f"/schedule dest add {extra}")
+
+        class TitledTG:
+            def __init__(self):
+                self.db_store = {}
+                self.posts = []
+
+            async def get_chat(self, c):
+                return Obj(
+                    id=c,
+                    type=enums.ChatType.CHANNEL,
+                    has_protected_content=False,
+                    title=titles.get(c, ""),
+                )
+
+            async def get_chat_member(self, c, u):
+                return Obj(
+                    status=enums.ChatMemberStatus.ADMINISTRATOR,
+                    privileges=Obj(can_post_messages=True),
+                    user=Obj(is_bot=True, id=u, username="examplebot"),
+                )
+
+            async def get_messages(self, c, i, replies=0):
+                if c == src:
+                    return types.Message(
+                        id=i,
+                        chat=types.Chat(id=c, type=enums.ChatType.CHANNEL),
+                        video=Obj(file_id="v1", file_unique_id="u1"),
+                        caption="old",
+                    )
+                return [self.db_store[k] for k in i]
+
+            async def send_cached_media(self, c, file_id, **kwargs):
+                m = types.Message(
+                    id=50,
+                    chat=types.Chat(id=c, type=enums.ChatType.CHANNEL),
+                    video=Obj(file_id="v1", file_unique_id="u1"),
+                    caption=kwargs.get("caption", ""),
+                )
+                self.db_store[50] = m
+                return m
+
+            async def send_message(self, c, text, **kwargs):
+                self.posts.append((c, text, kwargs.get("entities", [])))
+                return types.Message(
+                    id=90 + len(self.posts),
+                    chat=types.Chat(id=c, type=enums.ChatType.CHANNEL),
+                    text=text,
+                )
+
+        tg = TitledTG()
+        self.store.enqueue(["https://t.me/c/1234567890/1"], self.cfg)
+        w = Worker(tg, self.store, self.cfg)
+        await w.tick()
+        self.assertEqual(len(tg.posts), 2)
+        self.assertTrue(tg.posts[0][1].startswith("Main Channel 🔥\n\nHere is the link:\nhttps://t.me/examplebot?start="))
+        self.assertEqual(len(tg.posts[0][2]), 2)
+        self.assertTrue(tg.posts[1][1].startswith("Backup Vault\n\nHere is the link:\nhttps://t.me/examplebot?start="))
+        self.assertEqual(len(tg.posts[1][2]), 2)

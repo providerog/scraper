@@ -11,6 +11,7 @@ from mapping import (
     Invalid,
     extract_bot_start_links,
     fingerprint,
+    format_quoted_link_post,
     identity,
     link_for,
     media,
@@ -57,6 +58,20 @@ class Worker:
         self.user_session = user_session
         self._check_cache_ttl = max(0, check_cache_ttl)
         self._check_cache = {}
+        self._title_cache = {}
+
+    async def _get_channel_title(self, chat_id):
+        now = time.monotonic()
+        cached = self._title_cache.get(chat_id)
+        if cached and now < cached[1]:
+            return cached[0]
+        try:
+            chat = await self.tg.get_chat(chat_id)
+            title = (getattr(chat, "title", None) or "").strip() or None
+        except Exception:  # noqa: BLE001 - never block publishing if title lookup fails
+            return None
+        self._title_cache[chat_id] = (title, now + 600)
+        return title
 
     def source_client(self):
         client = self.user_session.client if self.user_session else None
@@ -260,7 +275,9 @@ class Worker:
                 last_err = exc
         raise last_verify_err or last_err or Invalid("No bot link returned media directly")
 
-    async def _publish_ready_post(self, j, chat, caption_items, *, link_only=True):
+    async def _publish_ready_post(
+        self, j, chat, caption_items, *, link_only=True, channel_title=None
+    ):
         allow_protected = self.source_client() is not self.tg
         try:
             return await send_ready_post(
@@ -271,6 +288,7 @@ class Worker:
                 j["position"],
                 allow_source_protected=allow_protected,
                 link_only=link_only,
+                channel_title=channel_title,
             )
         except errors.BadRequest:
             if not allow_protected:
@@ -290,6 +308,7 @@ class Worker:
                     j["position"],
                     max_len=2048,
                     link_only=link_only,
+                    channel_title=channel_title,
                 )
                 fields_override = [
                     {
@@ -413,11 +432,18 @@ class Worker:
         media_chat=None,
     ):
         field, chat = ("published", j["dest"]) if publish else ("uploads", j["db"])
+        channel_title = (
+            await self._get_channel_title(chat) if publish and link_only else None
+        )
         self.store.save(j, "Publishing" if publish else "Uploading")
         try:
             if publish and ready_post:
                 sent = await self._publish_ready_post(
-                    j, chat, caption_items or items, link_only=link_only
+                    j,
+                    chat,
+                    caption_items or items,
+                    link_only=link_only,
+                    channel_title=channel_title,
                 )
             elif publish and text_only:
                 sent = await send_text_post(
@@ -427,6 +453,7 @@ class Worker:
                     j["link"],
                     j["position"],
                     link_only=link_only,
+                    channel_title=channel_title,
                 )
             else:
                 sent = await send(
@@ -439,6 +466,7 @@ class Worker:
                     allow_source_protected=self.source_client() is not self.tg,
                     link_only=publish and link_only,
                     media_only=not publish and media_only,
+                    channel_title=channel_title,
                 )
         except (Invalid, errors.FloodWait, errors.BadRequest, errors.Forbidden):
             self.store.save(j, "Processing", "send rejected")
@@ -947,9 +975,14 @@ class Worker:
         ready_post=False,
     ):
         await self.admin(dest_id, "me")
+        channel_title = await self._get_channel_title(dest_id) if link_only else None
         if ready_post:
             return await self._publish_ready_post(
-                j, dest_id, caption_items or items, link_only=link_only
+                j,
+                dest_id,
+                caption_items or items,
+                link_only=link_only,
+                channel_title=channel_title,
             )
         if text_only:
             return await send_text_post(
@@ -959,6 +992,7 @@ class Worker:
                 j["link"],
                 j["position"],
                 link_only=link_only,
+                channel_title=channel_title,
             )
         return await send(
             self.tg,
@@ -969,6 +1003,7 @@ class Worker:
             media_messages=media_messages,
             allow_source_protected=self.source_client() is not self.tg,
             link_only=link_only,
+            channel_title=channel_title,
         )
 
     async def deliver_scheduled(self):
@@ -993,12 +1028,15 @@ class Worker:
                 }
                 if item.get("text_only") and item.get("link_only"):
                     await self.admin(dest_id, "me")
-                    await self.tg.send_message(
-                        dest_id,
-                        item["link"],
-                        parse_mode=enums.ParseMode.DISABLED,
-                        disable_web_page_preview=True,
-                    )
+                    channel_title = await self._get_channel_title(dest_id)
+                    text, entities = format_quoted_link_post(item["link"], channel_title)
+                    kwargs = {
+                        "parse_mode": enums.ParseMode.DISABLED,
+                        "disable_web_page_preview": True,
+                    }
+                    if entities:
+                        kwargs["entities"] = entities
+                    await self.tg.send_message(dest_id, text, **kwargs)
                 elif item.get("ready_post"):
                     source = self.source_client()
                     raw_src = await source.get_messages(
