@@ -1974,6 +1974,15 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(kb.inline_keyboard[1][0].callback_data, "pickbot:abc123:melonibot")
 
         # Worker sends @MeloniBot job strictly to ch3 & ch4 (NEVER ch1 or ch2!)
+        # Also verify /schedule dest rules accept per-bot channels and /route bot remove cleans orphan deliveries.
+        sched_out = app.command(self.store, self.cfg, f"/schedule dest every {ch3} 30m")
+        self.assertIn("Schedule: ON", sched_out)
+        self.store.set("scheduled_deliveries", [{"job_id": 99, "bot": "melonibot", "dest": ch4}])
+        app.command(self.store, self.cfg, f"/route bot @MeloniBot remove {ch4}")
+        self.assertEqual(self.store.get("scheduled_deliveries", []), [])
+        app.command(self.store, self.cfg, f"/route bot @MeloniBot add {ch4}")
+        app.command(self.store, self.cfg, "/schedule off")
+
         class TwoBotTG:
             def __init__(self):
                 self.db_store = {}

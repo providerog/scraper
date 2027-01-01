@@ -634,8 +634,15 @@ def command(store, cfg, text, resolved_bot=None, actor_id=None):
                 return format_routes_status(store, cfg)
             mode_arg = args[2].lower()
             if mode_arg == "clear":
-                bot_dests.pop(bname, None)
+                removed = set(bot_dests.pop(bname, []))
                 store.set("bot_dests", bot_dests)
+                if removed:
+                    pending = [
+                        p
+                        for p in store.get("scheduled_deliveries", [])
+                        if not (p.get("bot") == bname and p.get("dest") in removed)
+                    ]
+                    store.set("scheduled_deliveries", pending)
                 return format_routes_status(store, cfg)
             reserved = set(cfg.sources) | {db for _, db in cfg.bindings.values()}
             if mode_arg in ("add", "remove"):
@@ -661,6 +668,12 @@ def command(store, cfg, text, resolved_bot=None, actor_id=None):
                         bot_dests[bname] = cur
                     else:
                         bot_dests.pop(bname, None)
+                    pending = [
+                        p
+                        for p in store.get("scheduled_deliveries", [])
+                        if not (p.get("bot") == bname and p.get("dest") == cid)
+                    ]
+                    store.set("scheduled_deliveries", pending)
                 store.set("bot_dests", bot_dests)
                 return format_routes_status(store, cfg)
             new_dests = []
@@ -780,11 +793,16 @@ def command(store, cfg, text, resolved_bot=None, actor_id=None):
                 store.set("scheduled_deliveries", pending)
                 store.set("schedule", sched)
                 return format_schedule_status(sched, cfg.dest)
+            known_dests = {
+                *([cfg.dest] if cfg.dest is not None else []),
+                *sched["dests"],
+                *(d for ds in get_bot_dests(store).values() for d in ds),
+            }
             if action in ("on", "off"):
                 require(len(args) == 3, f"Use /schedule dest {action} -100CHANNEL_ID")
                 require(
-                    cid == cfg.dest or cid in sched["dests"],
-                    "add channel first with /schedule dest add -100CHANNEL_ID",
+                    cid in known_dests,
+                    "add channel first with /schedule dest add or /route bot",
                 )
                 entry = dict(sched["dest_settings"].get(key, {}))
                 entry["enabled"] = action == "on"
@@ -795,8 +813,8 @@ def command(store, cfg, text, resolved_bot=None, actor_id=None):
             if action == "every":
                 require(len(args) == 4, "Use /schedule dest every -100CHANNEL_ID 60m|default")
                 require(
-                    cid == cfg.dest or cid in sched["dests"],
-                    "add channel first with /schedule dest add -100CHANNEL_ID",
+                    cid in known_dests,
+                    "add channel first with /schedule dest add or /route bot",
                 )
                 entry = dict(sched["dest_settings"].get(key, {"enabled": True}))
                 if args[3].lower() == "default":
@@ -809,8 +827,8 @@ def command(store, cfg, text, resolved_bot=None, actor_id=None):
                 return format_schedule_status(sched, cfg.dest)
             if action == "quiet":
                 require(
-                    cid == cfg.dest or cid in sched["dests"],
-                    "add channel first with /schedule dest add -100CHANNEL_ID",
+                    cid in known_dests,
+                    "add channel first with /schedule dest add or /route bot",
                 )
                 entry = dict(sched["dest_settings"].get(key, {"enabled": True}))
                 if len(args) == 4 and args[3].lower() in ("default", "off", "none"):
