@@ -1622,7 +1622,7 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
     async def test_batch_stats_retry_failed_and_watch_command(self):
         from mapping import Invalid
 
-        self.assertEqual(app.BUILD_VERSION, "v2.14")
+        self.assertEqual(app.BUILD_VERSION, "v2.15")
         cmds = {c.command for c in app.bot_commands_menu()}
         self.assertIn("watch", cmds)
         self.assertTrue(app._is_transient_failure("FloodWait (30s)"))
@@ -1781,3 +1781,160 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
         with patch("worker.send", new=AsyncMock(return_value=[v_db, p_db])):
             await w2.write(j2, [p_src, v_src], publish=False, media_only=True)
         self.assertEqual(j2["uploads"], [10, 11])
+
+    async def test_scheduler_quiet_hours_and_multi_dest(self):
+        from datetime import datetime
+        from mapping import Invalid
+        from scheduler import (
+            IST,
+            check_schedule_gate,
+            in_quiet_hours,
+            mark_posted,
+            parse_duration_minutes,
+            parse_hhmm,
+            seconds_until_quiet_end,
+        )
+        from worker import Worker
+
+        # Parser checks
+        self.assertEqual(parse_hhmm("0:05"), "00:05")
+        self.assertEqual(parse_hhmm("23:59"), "23:59")
+        with self.assertRaises(Invalid):
+            parse_hhmm("25:00")
+        self.assertEqual(parse_duration_minutes("30m"), 30)
+        self.assertEqual(parse_duration_minutes("2h"), 120)
+        self.assertEqual(parse_duration_minutes("1h30m"), 90)
+        self.assertEqual(parse_duration_minutes("off"), 0)
+
+        # Quiet hours 00:00 -> 06:00 IST and overnight 22:00 -> 06:00 IST
+        t_night = datetime(2027, 1, 1, 2, 30, tzinfo=IST)
+        t_day = datetime(2027, 1, 1, 10, 0, tzinfo=IST)
+        t_late = datetime(2027, 1, 1, 23, 0, tzinfo=IST)
+        self.assertTrue(in_quiet_hours(t_night, "00:00", "06:00"))
+        self.assertFalse(in_quiet_hours(t_day, "00:00", "06:00"))
+        self.assertEqual(seconds_until_quiet_end(t_night, "00:00", "06:00"), 3 * 3600 + 30 * 60)
+        self.assertTrue(in_quiet_hours(t_late, "22:00", "06:00"))
+        self.assertTrue(in_quiet_hours(t_night, "22:00", "06:00"))
+        self.assertFalse(in_quiet_hours(t_day, "22:00", "06:00"))
+
+        # Command lifecycle + conflict checks
+        self.assertIn("schedule", {c.command for c in app.bot_commands_menu()})
+        self.assertIn("Schedule: OFF", app.command(self.store, self.cfg, "/schedule"))
+        out = app.command(self.store, self.cfg, "/schedule every 30m")
+        self.assertIn("Schedule: ON", out)
+        self.assertIn("Interval: 30m", out)
+        out = app.command(self.store, self.cfg, "/schedule quiet 00:00 06:00")
+        self.assertIn("Quiet hours: 00:00–06:00 IST", out)
+        self.assertIn("Schedule: ON", app.command(self.store, self.cfg, "/settings"))
+
+        extra_now = -1001234567895
+        extra_later = -1001234567896
+        app.command(self.store, self.cfg, f"/schedule dest add {extra_now}")
+        app.command(self.store, self.cfg, f"/schedule dest add {extra_later}")
+        app.command(self.store, self.cfg, f"/schedule dest every {extra_later} 60m")
+        with self.assertRaisesRegex(Invalid, "conflicts"):
+            app.command(self.store, self.cfg, "/schedule dest add -1001234567890")  # source channel
+        with self.assertRaisesRegex(Invalid, "conflicts"):
+            app.command(self.store, self.cfg, "/schedule dest add -1001234567892")  # DB channel
+
+        # Interval gating check
+        sched = self.store.get("schedule")
+        sched = mark_posted(sched, extra_later, now_ts=t_day.timestamp())
+        self.store.set("schedule", sched)
+        ok_now, _, _ = check_schedule_gate(sched, extra_now, now_ts=t_day.timestamp())
+        ok_later, wait_later, reason_later = check_schedule_gate(
+            sched, extra_later, now_ts=t_day.timestamp() + 600
+        )
+        ok_night, _, reason_night = check_schedule_gate(
+            sched, extra_now, now_ts=t_night.timestamp()
+        )
+        self.assertTrue(ok_now)
+        self.assertFalse(ok_later)
+        self.assertGreater(wait_later, 0)
+        self.assertIn("1h", reason_later)
+        self.assertIn("50m 0s left", reason_later)
+        self.assertFalse(ok_night)
+        self.assertIn("00:00–06:00", reason_night)
+
+        # Worker multi-destination fan-out: 1 DB upload, immediate send to primary + extra_now, deferred send to extra_later
+        src, dest, db = -1001234567890, -1001234567891, -1001234567892
+        app.command(self.store, self.cfg, f"/filebot add @ExampleBot {db}", 111)
+        app.command(self.store, self.cfg, "/filebot use @ExampleBot")
+        # Clear quiet hours so live datetime.now() never blocks the test in CI.
+        app.command(self.store, self.cfg, "/schedule quiet off")
+        app.command(self.store, self.cfg, "/schedule every off")
+        app.command(self.store, self.cfg, f"/schedule dest every {extra_later} 60m")
+        s = self.store.get("schedule")
+        s = mark_posted(s, extra_later)
+        self.store.set("schedule", s)
+
+        class MultiTG:
+            def __init__(self):
+                self.db_store = {}
+                self.db_sends = 0
+                self.dest_posts = []
+
+            async def get_chat(self, c):
+                return Obj(id=c, type=enums.ChatType.CHANNEL, has_protected_content=False)
+
+            async def get_chat_member(self, c, u):
+                return Obj(
+                    status=enums.ChatMemberStatus.ADMINISTRATOR,
+                    privileges=Obj(can_post_messages=True),
+                    user=Obj(is_bot=True, id=u, username="examplebot"),
+                )
+
+            async def get_messages(self, c, i, replies=0):
+                if c == src:
+                    return types.Message(
+                        id=i,
+                        chat=types.Chat(id=c, type=enums.ChatType.CHANNEL),
+                        video=Obj(file_id="v1", file_unique_id="u1"),
+                        caption="old",
+                    )
+                return [self.db_store[k] for k in i]
+
+            async def send_cached_media(self, c, file_id, **kwargs):
+                self.db_sends += 1
+                m = types.Message(
+                    id=50,
+                    chat=types.Chat(id=c, type=enums.ChatType.CHANNEL),
+                    video=Obj(file_id="v1", file_unique_id="u1"),
+                    caption=kwargs.get("caption", ""),
+                )
+                self.db_store[50] = m
+                return m
+
+            async def send_message(self, c, text, **kwargs):
+                self.dest_posts.append((c, text))
+                return types.Message(
+                    id=90 + len(self.dest_posts),
+                    chat=types.Chat(id=c, type=enums.ChatType.CHANNEL),
+                    text=text,
+                )
+
+        tg = MultiTG()
+        self.store.enqueue(["https://t.me/c/1234567890/1"], self.cfg)
+        w = Worker(tg, self.store, self.cfg)
+        res = await w.tick()
+        self.assertIn("Published", res)
+        self.assertEqual(tg.db_sends, 1)  # uploaded ONCE to DB
+        self.assertEqual([c for c, _ in tg.dest_posts], [dest, extra_now])
+        self.assertEqual(tg.dest_posts[0][1], tg.dest_posts[1][1])
+        self.assertEqual(len(self.store.get("scheduled_deliveries", [])), 1)
+        self.assertEqual(self.store.get("scheduled_deliveries")[0]["dest"], extra_later)
+
+        # Before extra_later's interval elapses -> deliver_scheduled does nothing.
+        self.assertIsNone(await w.deliver_scheduled())
+        self.assertEqual(len(tg.dest_posts), 2)
+
+        # Once extra_later's interval clears -> deliver_scheduled sends automatically!
+        s = self.store.get("schedule")
+        s["last_post_at"][str(extra_later)] = 0
+        self.store.set("schedule", s)
+        dres = await w.deliver_scheduled()
+        self.assertIn(f"→ {extra_later}", dres)
+        self.assertEqual(len(tg.dest_posts), 3)
+        self.assertEqual(tg.dest_posts[2][0], extra_later)
+        self.assertEqual(tg.dest_posts[2][1], tg.dest_posts[0][1])
+        self.assertEqual(self.store.get("scheduled_deliveries", []), [])

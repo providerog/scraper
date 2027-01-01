@@ -19,12 +19,20 @@ from pyrogram import Client, enums, errors, filters, idle, types
 from mapping import Invalid, require
 from media_transfer import clear_interrupted_downloads
 from queue_store import ACTIVE, LINK, Store, expand_batch_links
+from scheduler import (
+    check_schedule_gate,
+    format_duration,
+    format_schedule_status,
+    normalize_schedule,
+    parse_duration_minutes,
+    parse_hhmm,
+)
 from user_session import UserSession
 from watermark import DEFAULT_POSITION, DEFAULT_TEXT, POSITIONS, normalize_config
 from worker import Worker, summary
 
 IST = timezone(timedelta(hours=5, minutes=30))
-BUILD_VERSION = "v2.14"
+BUILD_VERSION = "v2.15"
 OWNER_ONLY_COMMANDS = {"/login", "/logout", "/admin", "/update"}
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 BANNER_TITLES = {
@@ -37,7 +45,7 @@ BANNER_TITLES = {
 _UI_DIVIDER = "<code>━━━━━━━━━━━━━━━━━━━━</code>"
 _UI_CMD_RE = re.compile(r"(?<![\w/])(/[a-z]{2,15})\b")
 _UI_LABEL_RE = re.compile(
-    r"^(Build|Time|User session|Mode|Caption|Position|Watermark|Watch|Batch progress|Published|Failed IDs|Queue|Sources|Destination|Filebot|Filebots|Admins|Status|Selected|Running|Paused|Bot restarted and is now online|Auto-added source\(s\))(?=:|\s|\(|$)",
+    r"^(Build|Time|User session|Mode|Caption|Position|Watermark|Watch|Schedule|Interval|Quiet hours|Channels|Batch progress|Published|Failed IDs|Queue|Sources|Destination|Filebot|Filebots|Admins|Status|Selected|Running|Paused|Bot restarted and is now online|Auto-added source\(s\))(?=:|\s|\(|$)",
 )
 
 
@@ -49,7 +57,7 @@ def banner_for_command(text):
     cmd = parts[0].lower().split("@", 1)[0]
     if cmd == "/start":
         return "home"
-    if cmd in ("/settings", "/source", "/destination", "/position", "/mode", "/caption", "/watermark", "/watch"):
+    if cmd in ("/settings", "/source", "/destination", "/position", "/mode", "/caption", "/watermark", "/watch", "/schedule"):
         return "settings"
     if cmd in ("/queue", "/batch"):
         return "queue"
@@ -337,6 +345,7 @@ def bot_commands_menu():
         types.BotCommand("start", "Open inline control menu"),
         types.BotCommand("batch", "Queue a range of posts (first last)"),
         types.BotCommand("watch", "Auto-monitor sources (on/off/status)"),
+        types.BotCommand("schedule", "Post interval, quiet hours, multi-channel"),
         types.BotCommand("settings", "Show routes and settings"),
         types.BotCommand("queue", "View active queue"),
         types.BotCommand("mode", "Switch auto or preview mode"),
@@ -394,6 +403,16 @@ def startup_message(client, store, cfg, user_session):
     wm = normalize_config(store.get("watermark"))
     wm_label = f"ON ({wm['text']}, {wm['position']})" if wm["enabled"] else "OFF"
     watch_label = "ON" if store.get("watch_enabled") else "OFF"
+    sched = normalize_schedule(store.get("schedule"))
+    if sched["enabled"]:
+        sched_parts = [format_duration(sched["interval_minutes"])]
+        if sched["quiet_start"]:
+            sched_parts.append(f"quiet {sched['quiet_start']}–{sched['quiet_end']} IST")
+        if sched["dests"]:
+            sched_parts.append(f"+{len(sched['dests'])} extra ch")
+        sched_label = f"ON ({', '.join(sched_parts)})"
+    else:
+        sched_label = "OFF"
     paused_reason = store.get("paused_reason")
     if store.get("paused") and isinstance(paused_reason, dict) and paused_reason.get("kind") == "verification":
         queue_state = f"Paused (verification #{paused_reason.get('job_id')})"
@@ -404,6 +423,7 @@ def startup_message(client, store, cfg, user_session):
         f"User session: {session_state}",
         f"Mode: {mode} • Caption: {caption_mode}",
         f"Watermark: {wm_label} • Watch: {watch_label}",
+        f"Schedule: {sched_label}",
         f"Queue: {queue_state} ({active_count} active"
         + (f", {uncertain_count} uncertain)" if uncertain_count else ")"),
         f"Sources: {len(cfg.sources)} • Destination: {cfg.dest or 'not set'}",
@@ -509,8 +529,131 @@ def command(store, cfg, text, resolved_bot=None, actor_id=None):
     if cmd == "/start":
         return (
             "/login • /login qr • /logout • /settings • /source • /destination • "
-            "/position • /mode • /caption • /watermark • /watch • /filebot • /queue • /batch • /admin • /update\n"
+            "/position • /mode • /caption • /watermark • /watch • /schedule • /filebot • /queue • /batch • /admin • /update\n"
             "Send private post links directly (auto-publishes without confirm) or use /batch <first_link> <last_link>."
+        )
+    if cmd == "/schedule":
+        sched = normalize_schedule(store.get("schedule"))
+        if not args or args[0].lower() == "status":
+            return format_schedule_status(sched, cfg.dest)
+        sub = args[0].lower()
+        if sub == "on":
+            sched["enabled"] = True
+            store.set("schedule", sched)
+            return format_schedule_status(sched, cfg.dest)
+        if sub == "off":
+            sched["enabled"] = False
+            store.set("schedule", sched)
+            return format_schedule_status(sched, cfg.dest)
+        if sub == "every":
+            require(len(args) == 2, "Use /schedule every 30m (or 2h, 1h30m, off)")
+            mins = parse_duration_minutes(args[1])
+            sched["interval_minutes"] = mins
+            if mins > 0:
+                sched["enabled"] = True
+            store.set("schedule", sched)
+            return format_schedule_status(sched, cfg.dest)
+        if sub == "quiet":
+            if len(args) == 2 and args[1].lower() in ("off", "none", "disable"):
+                sched["quiet_start"] = None
+                sched["quiet_end"] = None
+                store.set("schedule", sched)
+                return format_schedule_status(sched, cfg.dest)
+            require(len(args) == 3, "Use /schedule quiet 00:00 06:00 (or /schedule quiet off)")
+            q1, q2 = parse_hhmm(args[1]), parse_hhmm(args[2])
+            require(q1 != q2, "Quiet start and end times must be different")
+            sched["quiet_start"], sched["quiet_end"] = q1, q2
+            sched["enabled"] = True
+            store.set("schedule", sched)
+            return format_schedule_status(sched, cfg.dest)
+        if sub == "dest":
+            if len(args) == 1 or args[1].lower() == "list":
+                return format_schedule_status(sched, cfg.dest)
+            action = args[1].lower()
+            require(len(args) >= 3, "Use /schedule dest add|remove|on|off|every|quiet -100CHANNEL_ID ...")
+            try:
+                cid = int(args[2])
+            except ValueError:
+                raise Invalid("invalid channel ID")
+            require(cid < -(10**12), "expected channel ID starting with -100")
+            key = str(cid)
+            if action == "add":
+                require(len(args) == 3, "Use /schedule dest add -100CHANNEL_ID")
+                reserved = set(cfg.sources) | {db for _, db in cfg.bindings.values()}
+                require(
+                    cid not in reserved,
+                    "destination channel conflicts with source or database channel",
+                )
+                if cid == cfg.dest:
+                    entry = dict(sched["dest_settings"].get(key, {}))
+                    entry["enabled"] = True
+                    sched["dest_settings"][key] = entry
+                elif cid not in sched["dests"]:
+                    sched["dests"].append(cid)
+                sched["enabled"] = True
+                store.set("schedule", sched)
+                return format_schedule_status(sched, cfg.dest)
+            if action == "remove":
+                require(len(args) == 3, "Use /schedule dest remove -100CHANNEL_ID")
+                require(cid != cfg.dest, "cannot remove primary destination here; change /destination set instead")
+                require(cid in sched["dests"], "unknown extra destination channel")
+                sched["dests"].remove(cid)
+                sched["dest_settings"].pop(key, None)
+                sched["last_post_at"].pop(key, None)
+                pending = [p for p in store.get("scheduled_deliveries", []) if p.get("dest") != cid]
+                store.set("scheduled_deliveries", pending)
+                store.set("schedule", sched)
+                return format_schedule_status(sched, cfg.dest)
+            if action in ("on", "off"):
+                require(len(args) == 3, f"Use /schedule dest {action} -100CHANNEL_ID")
+                require(
+                    cid == cfg.dest or cid in sched["dests"],
+                    "add channel first with /schedule dest add -100CHANNEL_ID",
+                )
+                entry = dict(sched["dest_settings"].get(key, {}))
+                entry["enabled"] = action == "on"
+                sched["dest_settings"][key] = entry
+                sched["enabled"] = True
+                store.set("schedule", sched)
+                return format_schedule_status(sched, cfg.dest)
+            if action == "every":
+                require(len(args) == 4, "Use /schedule dest every -100CHANNEL_ID 60m|default")
+                require(
+                    cid == cfg.dest or cid in sched["dests"],
+                    "add channel first with /schedule dest add -100CHANNEL_ID",
+                )
+                entry = dict(sched["dest_settings"].get(key, {"enabled": True}))
+                if args[3].lower() == "default":
+                    entry.pop("interval_minutes", None)
+                else:
+                    entry["interval_minutes"] = parse_duration_minutes(args[3])
+                sched["dest_settings"][key] = entry
+                sched["enabled"] = True
+                store.set("schedule", sched)
+                return format_schedule_status(sched, cfg.dest)
+            if action == "quiet":
+                require(
+                    cid == cfg.dest or cid in sched["dests"],
+                    "add channel first with /schedule dest add -100CHANNEL_ID",
+                )
+                entry = dict(sched["dest_settings"].get(key, {"enabled": True}))
+                if len(args) == 4 and args[3].lower() in ("default", "off", "none"):
+                    entry.pop("quiet_start", None)
+                    entry.pop("quiet_end", None)
+                else:
+                    require(
+                        len(args) == 5,
+                        "Use /schedule dest quiet -100CHANNEL_ID 00:00 06:00|default",
+                    )
+                    q1, q2 = parse_hhmm(args[3]), parse_hhmm(args[4])
+                    require(q1 != q2, "Quiet start and end times must be different")
+                    entry["quiet_start"], entry["quiet_end"] = q1, q2
+                sched["dest_settings"][key] = entry
+                sched["enabled"] = True
+                store.set("schedule", sched)
+                return format_schedule_status(sched, cfg.dest)
+        raise Invalid(
+            "Use /schedule, /schedule on|off, /schedule every 30m, /schedule quiet 00:00 06:00, or /schedule dest ..."
         )
     if cmd == "/watch":
         enabled = bool(store.get("watch_enabled"))
@@ -612,12 +755,23 @@ def command(store, cfg, text, resolved_bot=None, actor_id=None):
         wm = normalize_config(store.get("watermark"))
         wm_label = f"ON ({wm['text']}, {wm['position']})" if wm["enabled"] else "OFF"
         watch_label = "ON" if store.get("watch_enabled") else "OFF"
+        sched = normalize_schedule(store.get("schedule"))
+        if sched["enabled"]:
+            sched_parts = [format_duration(sched["interval_minutes"])]
+            if sched["quiet_start"]:
+                sched_parts.append(f"quiet {sched['quiet_start']}–{sched['quiet_end']} IST")
+            if sched["dests"]:
+                sched_parts.append(f"+{len(sched['dests'])} extra ch")
+            sched_label = f"ON ({', '.join(sched_parts)})"
+        else:
+            sched_label = "OFF"
         return (
             f"Build: {BUILD_VERSION}\n"
             f"Sources: {', '.join(map(str, sorted(cfg.sources))) or 'not set'}\n"
             f"Destination: {cfg.dest or 'not set'}\n"
             f"Mode: {mode} • Caption: {caption_mode} • Position: {cfg.position}\n"
             f"Watermark: {wm_label} • Watch: {watch_label}\n"
+            f"Schedule: {sched_label}\n"
             f"Admins: {len(get_admins(store))}\n"
             + command(store, cfg, "/filebot list")
             + "\n/source add|remove -100CHANNEL_ID (or just send a post link)"
@@ -625,6 +779,7 @@ def command(store, cfg, text, resolved_bot=None, actor_id=None):
             "\n/filebot add botusername -100DB_ID [-100DEST_ID]"
             "\n/watermark @FreeDish1 | pos bottom-right | on|off"
             "\n/watch on|off|status"
+            "\n/schedule every 30m | quiet 00:00 06:00 | dest add -100ID"
             "\n/admin add|remove USER_ID"
         )
     if cmd == "/source":
@@ -1264,6 +1419,17 @@ async def main():
                             "expected channel",
                         )
                         await worker.admin(channel, "me")
+                if len(parts) == 4 and [cmd_head, sub_head] == ["/schedule", "dest"] and parts[2].lower() == "add":
+                    try:
+                        extra_ch = int(parts[3])
+                    except ValueError:
+                        raise Invalid("invalid channel ID")
+                    extra_chat = await client.get_chat(extra_ch)
+                    require(
+                        extra_chat.type == enums.ChatType.CHANNEL and extra_chat.id == extra_ch,
+                        "expected channel",
+                    )
+                    await worker.admin(extra_ch, "me")
                 if len(parts) >= 4 and [cmd_head, sub_head] == ["/queue", "resolve"] and parts[3].lower() == "upload":
                     require(
                         5 <= len(parts) <= 14
@@ -1297,7 +1463,7 @@ async def main():
         try:
             reply_banner = (
                 banner_for_command(effective_text)
-                if response_markup is not None or (parts and parts[0].lower().split("@", 1)[0] in ("/start", "/settings", "/queue", "/batch", "/admin", "/login", "/logout", "/filebot", "/update", "/watermark", "/watch"))
+                if response_markup is not None or (parts and parts[0].lower().split("@", 1)[0] in ("/start", "/settings", "/queue", "/batch", "/admin", "/login", "/logout", "/filebot", "/update", "/watermark", "/watch", "/schedule"))
                 else None
             )
             await notify(
@@ -1560,11 +1726,33 @@ async def main():
                         and time.time() >= float(paused_reason.get("next_check_at", 0))
                     ):
                         store.set("paused", False)
-                    active_before = store.find(*ACTIVE)
-                    if active_before and active_before[0]["status"] == "Queued":
-                        tick_job_id = active_before[0]["id"]
-                        tick_batch_id = active_before[0].get("batch_id")
-                    result = await worker.tick()
+                    result = await worker.deliver_scheduled()
+                    if result is None:
+                        active_before = store.find(*ACTIVE)
+                        if active_before and active_before[0]["status"] == "Queued":
+                            tick_job_id = active_before[0]["id"]
+                            tick_batch_id = active_before[0].get("batch_id")
+                            sched = normalize_schedule(store.get("schedule"))
+                            can_run = True
+                            if sched["enabled"]:
+                                p_dest = active_before[0]["dest"]
+                                ds = sched.get("dest_settings", {})
+                                primary_on = ds.get(str(p_dest), {}).get("enabled", True)
+                                if primary_on:
+                                    can_run, _, _ = check_schedule_gate(sched, p_dest)
+                                else:
+                                    extras = [
+                                        d
+                                        for d in sched.get("dests", [])
+                                        if d != p_dest and ds.get(str(d), {}).get("enabled", True)
+                                    ]
+                                    can_run = any(
+                                        check_schedule_gate(sched, d)[0] for d in extras
+                                    )
+                            if can_run:
+                                result = await worker.tick()
+                        else:
+                            result = await worker.tick()
                     if result:
                         paused_reason = store.get("paused_reason")
                         if (

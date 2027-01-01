@@ -14,6 +14,7 @@ Standalone Telegram controller for an owner, authorized admins, and one or more 
 - **Verification wait & auto-resume (no bypass, no button):** If an external bot `?start=` link requires token, ad, or force-join verification (does not send media directly), the queue holds that job in **Queued** (never bypassed or lost), sends **one** alert, and automatically re-checks on a gentle 45–120s backoff. As soon as you finish verification in your Telegram account, the bot picks up the media and continues the batch on its own.
 - **Live batch progress card & auto-retry:** Multi-post `/batch` runs edit one button-free live progress message (`[████████░░] done/total`, Published/Failed/Skipped/Uncertain counts) and automatically retry transient failures (up to 2 passes) without manual clicks. `/queue retryfailed` remains available as an optional command.
 - **Auto-monitor mode (ON by default):** Gently polls configured source channels every 45 seconds using the logged-in user session (skipping old history on first sync and deduplicating albums) and automatically queues new posts as they arrive. Toggle anytime with `/watch on|off|status`.
+- **Post scheduler & multi-destination (`/schedule`):** Set posting intervals (e.g. `30m`, `2h`, `1h30m`), quiet hours in IST (e.g. `00:00 06:00` so nothing posts overnight), and extra destination channels with optional per-channel rules. Media is uploaded to Corning DB only once and fanned out automatically when each channel's window opens.
 - **Crash recovery & upload recovery:** Resumes queued jobs after restarts; interrupted uploads/publishes are marked **Uncertain**. Visible database uploads can be recovered with `/queue resolve JOB_ID upload DB_MESSAGE_ID [...]`.
 - **Self-update from Telegram:** Owner can run `/update` (checks origin `providerog/scraper`, branch `main`, clean tracked state, fast-forward fetch, rebuilds images, waits for healthchecks).
 
@@ -46,8 +47,14 @@ Keep `.env` and `data/` out of Git.
 
 ### Owner & Authorized Admins
 - `/start` — help summary and inline menu
-- `/settings` — current routes, destination, mode, caption mode, position, watermark, watch status, filebots, admin count
+- `/settings` — current routes, destination, mode, caption mode, position, watermark, watch status, schedule, filebots, admin count
 - `/watch on|off|status` — auto-monitor configured source channels every 45s (new posts only; requires `/login`)
+- `/schedule` | `/schedule on|off` — view or toggle the post scheduler
+- `/schedule every 30m` (or `2h`, `1h30m`, `off`) — set global gap between posts
+- `/schedule quiet 00:00 06:00` (or `off`) — pause posting during quiet hours (IST)
+- `/schedule dest add|remove|on|off -100CHANNEL_ID` — add, remove, or toggle extra destination channels
+- `/schedule dest every -100CHANNEL_ID 60m|default` — per-channel posting interval
+- `/schedule dest quiet -100CHANNEL_ID 00:00 06:00|default` — per-channel quiet hours (IST)
 - `/mode auto|preview` — `auto` (default) publishes straight to destination; `preview` waits for `/confirm ID`
 - `/caption replace|link|keep` — `replace` (default) uploads media-only to DB and sends text-only caption with old links replaced to destination; `link` sends media + link only; `keep` sends media + original caption + link
 - `/destination set -100CHANNEL_ID` — set destination channel (bot must be admin with post rights)

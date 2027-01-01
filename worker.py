@@ -29,6 +29,12 @@ from media_transfer import (
     upload,
     verify_hashes,
 )
+from scheduler import (
+    check_schedule_gate,
+    effective_targets,
+    mark_posted,
+    normalize_schedule,
+)
 from source_reader import SourceReader
 from watermark import apply_text_watermark, normalize_config
 
@@ -662,17 +668,98 @@ class Worker:
         else:
             j.update(token=token, link=url)
         if j.get("approved") or mode == "auto":
-            await self.write(
-                j,
-                items,
-                True,
-                media_messages=stored,
-                link_only=dest_link_only,
-                text_only=publish_text_only,
-                ready_post=publish_ready_post,
-                caption_items=caption_items,
-                media_chat=media_chat,
-            )
+            sched = normalize_schedule(self.store.get("schedule"))
+            targets = effective_targets(j["dest"], sched) if sched["enabled"] else [j["dest"]]
+            primary_enabled = j["dest"] in targets
+            if primary_enabled:
+                await self.write(
+                    j,
+                    items,
+                    True,
+                    media_messages=stored,
+                    link_only=dest_link_only,
+                    text_only=publish_text_only,
+                    ready_post=publish_ready_post,
+                    caption_items=caption_items,
+                    media_chat=media_chat,
+                )
+                if sched["enabled"]:
+                    sched = mark_posted(sched, j["dest"])
+                    self.store.set("schedule", sched)
+            else:
+                j["published"] = []
+                self.store.save(j, "Published", "primary channel paused in /schedule")
+            extra_dests = [d for d in targets if d != j["dest"]]
+            if extra_dests:
+                extra_done = list(j.get("extra_published", []))
+                pending = list(self.store.get("scheduled_deliveries", []))
+                for dest_id in extra_dests:
+                    if dest_id in extra_done:
+                        continue
+                    allowed, _, _ = check_schedule_gate(sched, dest_id)
+                    if allowed:
+                        try:
+                            await self._publish_extra_dest(
+                                j,
+                                dest_id,
+                                items,
+                                stored,
+                                caption_items=caption_items,
+                                media_chat=media_chat,
+                                link_only=dest_link_only,
+                                text_only=publish_text_only,
+                                ready_post=publish_ready_post,
+                            )
+                            extra_done.append(dest_id)
+                            sched = mark_posted(sched, dest_id)
+                            self.store.set("schedule", sched)
+                        except Exception:  # noqa: BLE001 - queue retry for extra dest without failing primary
+                            if not any(
+                                p.get("job_id") == j["id"] and p.get("dest") == dest_id
+                                for p in pending
+                            ):
+                                pending.append(
+                                    {
+                                        "job_id": j["id"],
+                                        "dest": dest_id,
+                                        "link": j["link"],
+                                        "link_only": bool(dest_link_only),
+                                        "text_only": bool(publish_text_only),
+                                        "ready_post": bool(publish_ready_post),
+                                        "src": j["src"],
+                                        "members": list(j.get("members", [j["mid"]])),
+                                        "db": j["db"],
+                                        "uploads": list(j.get("uploads", [])),
+                                        "position": j["position"],
+                                        "bot": j["bot"],
+                                        "attempts": 0,
+                                    }
+                                )
+                    else:
+                        if not any(
+                            p.get("job_id") == j["id"] and p.get("dest") == dest_id
+                            for p in pending
+                        ):
+                            pending.append(
+                                {
+                                    "job_id": j["id"],
+                                    "dest": dest_id,
+                                    "link": j["link"],
+                                    "link_only": bool(dest_link_only),
+                                    "text_only": bool(publish_text_only),
+                                    "ready_post": bool(publish_ready_post),
+                                    "src": j["src"],
+                                    "members": list(j.get("members", [j["mid"]])),
+                                    "db": j["db"],
+                                    "uploads": list(j.get("uploads", [])),
+                                    "position": j["position"],
+                                    "bot": j["bot"],
+                                    "attempts": 0,
+                                }
+                            )
+                j["extra_published"] = extra_done
+                self.store.save(j, j["status"], j["reason"])
+                self.store.set("scheduled_deliveries", pending)
             return
         self.store.save(j, "Processing")
         if publish_ready_post:
@@ -834,6 +921,130 @@ class Worker:
                     (exc.value + 2) if isinstance(exc, errors.FloodWait) else 2**attempt
                 )
         return summary(j)
+
+    async def _publish_extra_dest(
+        self,
+        j,
+        dest_id,
+        items,
+        media_messages,
+        *,
+        caption_items=None,
+        media_chat=None,
+        link_only=True,
+        text_only=False,
+        ready_post=False,
+    ):
+        await self.admin(dest_id, "me")
+        if ready_post:
+            return await self._publish_ready_post(
+                j, dest_id, caption_items or items, link_only=link_only
+            )
+        if text_only:
+            return await send_text_post(
+                self.tg,
+                dest_id,
+                caption_items or items,
+                j["link"],
+                j["position"],
+                link_only=link_only,
+            )
+        return await send(
+            self.tg,
+            dest_id,
+            items,
+            j["link"],
+            j["position"],
+            media_messages=media_messages,
+            allow_source_protected=self.source_client() is not self.tg,
+            link_only=link_only,
+        )
+
+    async def deliver_scheduled(self):
+        """Deliver one pending scheduled extra-destination post whose schedule gate is open."""
+        pending = list(self.store.get("scheduled_deliveries", []))
+        if not pending or self.store.get("paused"):
+            return None
+        sched = normalize_schedule(self.store.get("schedule"))
+        for idx, item in enumerate(pending):
+            dest_id = item["dest"]
+            allowed, _, _ = check_schedule_gate(sched, dest_id)
+            if not allowed:
+                continue
+            try:
+                fake_job = {
+                    "id": item["job_id"],
+                    "link": item["link"],
+                    "position": item["position"],
+                    "src": item["src"],
+                    "bot": item["bot"],
+                    "db": item["db"],
+                }
+                if item.get("text_only") and item.get("link_only"):
+                    await self.admin(dest_id, "me")
+                    await self.tg.send_message(
+                        dest_id,
+                        item["link"],
+                        parse_mode=enums.ParseMode.DISABLED,
+                        disable_web_page_preview=True,
+                    )
+                elif item.get("ready_post"):
+                    source = self.source_client()
+                    raw_src = await source.get_messages(
+                        item["src"], item["members"], replies=0
+                    )
+                    src_items = raw_src if isinstance(raw_src, list) else [raw_src]
+                    await self._publish_extra_dest(
+                        fake_job,
+                        dest_id,
+                        src_items,
+                        None,
+                        caption_items=src_items,
+                        link_only=item.get("link_only", True),
+                        ready_post=True,
+                    )
+                else:
+                    stored = await self.tg.get_messages(
+                        item["db"], item["uploads"], replies=0
+                    )
+                    stored_list = stored if isinstance(stored, list) else [stored]
+                    await self._publish_extra_dest(
+                        fake_job,
+                        dest_id,
+                        stored_list,
+                        stored_list,
+                        media_chat=item["db"],
+                        link_only=item.get("link_only", True),
+                        text_only=item.get("text_only", False),
+                    )
+                pending.pop(idx)
+                self.store.set("scheduled_deliveries", pending)
+                sched = mark_posted(sched, dest_id)
+                self.store.set("schedule", sched)
+                try:
+                    j = self.store.job(item["job_id"])
+                    extra_done = list(j.get("extra_published", []))
+                    if dest_id not in extra_done:
+                        extra_done.append(dest_id)
+                        j["extra_published"] = extra_done
+                        self.store.save(j, j["status"], j["reason"])
+                except Invalid:
+                    pass
+                return f"#{item['job_id']} Scheduled post published → {dest_id}\n{item['link']}"
+            except errors.FloodWait as exc:
+                await asyncio.sleep(min(30, int(getattr(exc, "value", 5)) + 2))
+                return None
+            except Exception as exc:  # noqa: BLE001 - keep queue alive and retry up to 3 times
+                attempts = int(item.get("attempts", 0)) + 1
+                if attempts >= 3:
+                    pending.pop(idx)
+                    self.store.set("scheduled_deliveries", pending)
+                    detail = str(exc) if isinstance(exc, Invalid) else type(exc).__name__
+                    return f"#{item['job_id']} Scheduled delivery failed → {dest_id}: {detail}"
+                pending[idx] = {**item, "attempts": attempts}
+                self.store.set("scheduled_deliveries", pending)
+                return None
+        return None
 
     async def tick(self):
         if self.store.get("paused"):
