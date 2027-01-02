@@ -1622,7 +1622,7 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
     async def test_batch_stats_retry_failed_and_watch_command(self):
         from mapping import Invalid
 
-        self.assertEqual(app.BUILD_VERSION, "v2.17")
+        self.assertEqual(app.BUILD_VERSION, "v2.18")
         cmds = {c.command for c in app.bot_commands_menu()}
         self.assertIn("watch", cmds)
         self.assertTrue(app._is_transient_failure("FloodWait (30s)"))
@@ -2229,3 +2229,52 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(tg.posts[0][2]), 2)
         self.assertTrue(tg.posts[1][1].startswith("Backup Vault\n\nHere is the link:\nhttps://t.me/examplebot?start="))
         self.assertEqual(len(tg.posts[1][2]), 2)
+
+    async def test_set_forward_config_and_update_check(self):
+        self.assertIn("set_forward_config", {c.command for c in app.bot_commands_menu()})
+        res = app.command(
+            self.store,
+            self.cfg,
+            "/set_forward_config -1003912236286 -1003579804200 -1003425793197, -1005759435467 -1006055996770 -1001234567890",
+        )
+        self.assertIn("Added: 5", res)
+        self.assertIn("Skipped:", res)
+        self.assertIn("-1001234567890", res)
+        self.assertEqual(
+            self.store.get("schedule")["dests"],
+            [
+                -1003912236286,
+                -1003579804200,
+                -1003425793197,
+                -1005759435467,
+                -1006055996770,
+            ],
+        )
+        self.assertTrue(self.store.get("schedule")["enabled"])
+
+        # Per-bot bulk config
+        app.command(self.store, self.cfg, "/filebot add @ExampleBot -1001234567892", 111)
+        res2 = app.command(
+            self.store,
+            self.cfg,
+            "/set_forward_config @ExampleBot -1003912236286 -1003579804200",
+        )
+        self.assertIn("for @examplebot", res2)
+        self.assertEqual(
+            app.get_bot_dests(self.store)["examplebot"],
+            [-1003912236286, -1003579804200],
+        )
+
+        # Multi-ID /schedule dest add
+        app.command(self.store, self.cfg, "/schedule dest add -1007000000001 -1007000000002")
+        self.assertIn(-1007000000001, self.store.get("schedule")["dests"])
+        self.assertIn(-1007000000002, self.store.get("schedule")["dests"])
+
+        # /update check button + command
+        kb = app.update_keyboard("idle")
+        await kb.write(None)
+        self.assertEqual(kb.inline_keyboard[0][1].callback_data, "update:check")
+        msg = app.command(self.store, self.cfg, "/update check", actor_id=1)
+        self.assertIn("Checking GitHub", msg)
+        self.assertEqual(self.store.get("update")["state"], "check")
+        self.assertEqual(app.command(self.store, self.cfg, "/update status", actor_id=1), "Update: check")

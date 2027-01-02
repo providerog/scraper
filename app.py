@@ -32,7 +32,7 @@ from watermark import DEFAULT_POSITION, DEFAULT_TEXT, POSITIONS, normalize_confi
 from worker import Worker, summary
 
 IST = timezone(timedelta(hours=5, minutes=30))
-BUILD_VERSION = "v2.17"
+BUILD_VERSION = "v2.18"
 OWNER_ONLY_COMMANDS = {"/login", "/logout", "/admin", "/update"}
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 BANNER_TITLES = {
@@ -43,7 +43,7 @@ BANNER_TITLES = {
     "login": "◈ ᴄʜᴏᴏsᴇ ʏᴏᴜʀ ᴀᴄᴄᴇss",
 }
 _UI_DIVIDER = "<code>━━━━━━━━━━━━━━━━━━━━</code>"
-_UI_CMD_RE = re.compile(r"(?<![\w/])(/[a-z]{2,15})\b")
+_UI_CMD_RE = re.compile(r"(?<![\w/])(/[a-z_]{2,25})\b")
 _UI_LABEL_RE = re.compile(
     r"^(Build|Time|User session|Mode|Caption|Position|Watermark|Watch|Schedule|Interval|Quiet hours|Channels|Routes|Bot routes|Source routes|Batch progress|Published|Failed IDs|Queue|Sources|Destination|Filebot|Filebots|Admins|Status|Selected|Running|Paused|Bot restarted and is now online|Auto-added source\(s\))(?=:|\s|\(|$)",
 )
@@ -57,7 +57,7 @@ def banner_for_command(text):
     cmd = parts[0].lower().split("@", 1)[0]
     if cmd == "/start":
         return "home"
-    if cmd in ("/settings", "/source", "/destination", "/position", "/mode", "/caption", "/watermark", "/watch", "/schedule", "/route"):
+    if cmd in ("/settings", "/source", "/destination", "/position", "/mode", "/caption", "/watermark", "/watch", "/schedule", "/route", "/set_forward_config"):
         return "settings"
     if cmd in ("/queue", "/batch"):
         return "queue"
@@ -294,7 +294,7 @@ def settings_keyboard(is_owner=True):
 
 
 def update_keyboard(state=None):
-    if state == "requested":
+    if state in ("requested", "check"):
         top = [
             types.InlineKeyboardButton("↻ sᴛᴀᴛᴜs", callback_data="update:status"),
             types.InlineKeyboardButton("✕ ᴄᴀɴᴄᴇʟ", callback_data="update:cancel"),
@@ -304,7 +304,7 @@ def update_keyboard(state=None):
     else:
         top = [
             types.InlineKeyboardButton("▸ sᴛᴀʀᴛ ᴜᴘᴅᴀᴛᴇ", callback_data="update:start"),
-            types.InlineKeyboardButton("↻ sᴛᴀᴛᴜs", callback_data="update:status"),
+            types.InlineKeyboardButton("▸ ᴄʜᴇᴄᴋ", callback_data="update:check"),
         ]
     return types.InlineKeyboardMarkup(
         [
@@ -325,7 +325,7 @@ def markup_for_command(store, text, is_owner=True):
     sub = args[1:]
     if cmd == "/start":
         return menu_keyboard(is_owner=is_owner)
-    if cmd in ("/settings", "/source", "/destination", "/position", "/mode", "/caption", "/admin", "/filebot", "/watch"):
+    if cmd in ("/settings", "/source", "/destination", "/position", "/mode", "/caption", "/admin", "/filebot", "/watch", "/set_forward_config"):
         return settings_keyboard(is_owner=is_owner)
     if cmd == "/queue" and (
         not sub or sub in (["done"], ["pause"], ["resume"], ["retryfailed"], ["retry-failed"])
@@ -345,6 +345,7 @@ def bot_commands_menu():
         types.BotCommand("start", "Open inline control menu"),
         types.BotCommand("batch", "Queue a range of posts (first last)"),
         types.BotCommand("watch", "Auto-monitor sources (on/off/status)"),
+        types.BotCommand("set_forward_config", "Bulk add destination channels"),
         types.BotCommand("schedule", "Post interval, quiet hours, multi-channel"),
         types.BotCommand("route", "Map each bot & source to its channels"),
         types.BotCommand("settings", "Show routes and settings"),
@@ -617,9 +618,87 @@ def command(store, cfg, text, resolved_bot=None, actor_id=None):
     if cmd == "/start":
         return (
             "/login • /login qr • /logout • /settings • /source • /destination • "
-            "/position • /mode • /caption • /watermark • /watch • /schedule • /route • /filebot • /queue • /batch • /admin • /update\n"
+            "/position • /mode • /caption • /watermark • /watch • /schedule • /set_forward_config • /route • /filebot • /queue • /batch • /admin • /update\n"
             "Send private post links directly (auto-publishes without confirm) or use /batch <first_link> <last_link>."
         )
+    if cmd == "/set_forward_config":
+        require(
+            args,
+            "Use /set_forward_config -100CH1 -100CH2 ... (or /set_forward_config @bot -100CH1 -100CH2 ...)",
+        )
+        raw_tokens = []
+        for tok in args:
+            raw_tokens.extend(t.strip() for t in tok.split(",") if t.strip())
+        target_bot = None
+        if raw_tokens and raw_tokens[0].startswith("@"):
+            target_bot = raw_tokens.pop(0).lstrip("@").lower()
+            require(
+                target_bot in store.get("bots", {}),
+                f"unknown bot @{target_bot}; add it with /filebot add first",
+            )
+        require(raw_tokens, "Provide at least one -100CHANNEL_ID")
+        reserved = set(cfg.sources) | {db for _, db in cfg.bindings.values()}
+        valid_ids = []
+        bad_tokens = []
+        for tok in raw_tokens:
+            try:
+                cid = int(tok)
+            except ValueError:
+                bad_tokens.append(f"{tok} (invalid ID)")
+                continue
+            if cid >= -(10**12):
+                bad_tokens.append(f"{tok} (must start with -100)")
+                continue
+            if cid in reserved:
+                bad_tokens.append(f"{cid} (conflicts with source/DB)")
+                continue
+            if cid not in valid_ids:
+                valid_ids.append(cid)
+        require(valid_ids, "No valid destination channels found: " + ", ".join(bad_tokens))
+        if target_bot:
+            bot_dests = get_bot_dests(store)
+            cur = list(bot_dests.get(target_bot, []))
+            added, existed = [], []
+            for cid in valid_ids:
+                if cid in cur:
+                    existed.append(cid)
+                else:
+                    cur.append(cid)
+                    added.append(cid)
+            bot_dests[target_bot] = cur
+            store.set("bot_dests", bot_dests)
+            lines = [f"Forward config updated for @{target_bot}:"]
+            lines.append(f"Added: {len(added)} ({', '.join(map(str, added)) or 'none'})")
+            if existed:
+                lines.append(f"Already set: {len(existed)}")
+            if bad_tokens:
+                lines.append(f"Skipped: {', '.join(bad_tokens)}")
+            lines.append(format_routes_status(store, cfg))
+            return "\n".join(lines)
+        sched = normalize_schedule(store.get("schedule"))
+        added, existed = [], []
+        if cfg.dest is None:
+            set_routes(store, cfg, dest=valid_ids[0])
+            added.append(valid_ids[0])
+            rest = valid_ids[1:]
+        else:
+            rest = valid_ids
+        for cid in rest:
+            if cid == cfg.dest or cid in sched["dests"]:
+                existed.append(cid)
+            else:
+                sched["dests"].append(cid)
+                added.append(cid)
+        sched["enabled"] = True
+        store.set("schedule", sched)
+        lines = [f"Forward config updated (Scheduler ON):"]
+        lines.append(f"Added: {len(added)} ({', '.join(map(str, added)) or 'none'})")
+        if existed:
+            lines.append(f"Already set: {len(existed)}")
+        if bad_tokens:
+            lines.append(f"Skipped: {', '.join(bad_tokens)}")
+        lines.append(format_schedule_status(sched, cfg.dest))
+        return "\n".join(lines)
     if cmd == "/route":
         if not args or args[0].lower() in ("list", "status"):
             return format_routes_status(store, cfg)
@@ -767,18 +846,27 @@ def command(store, cfg, text, resolved_bot=None, actor_id=None):
             require(cid < -(10**12), "expected channel ID starting with -100")
             key = str(cid)
             if action == "add":
-                require(len(args) == 3, "Use /schedule dest add -100CHANNEL_ID")
+                require(len(args) >= 3, "Use /schedule dest add -100CHANNEL_ID [-100CHANNEL_ID ...]")
                 reserved = set(cfg.sources) | {db for _, db in cfg.bindings.values()}
-                require(
-                    cid not in reserved,
-                    "destination channel conflicts with source or database channel",
-                )
-                if cid == cfg.dest:
-                    entry = dict(sched["dest_settings"].get(key, {}))
-                    entry["enabled"] = True
-                    sched["dest_settings"][key] = entry
-                elif cid not in sched["dests"]:
-                    sched["dests"].append(cid)
+                raw_ids = []
+                for tok in args[2:]:
+                    raw_ids.extend(t.strip() for t in tok.split(",") if t.strip())
+                for tok in raw_ids:
+                    try:
+                        one_id = int(tok)
+                    except ValueError:
+                        raise Invalid("invalid channel ID")
+                    require(one_id < -(10**12), "expected channel ID starting with -100")
+                    require(
+                        one_id not in reserved,
+                        "destination channel conflicts with source or database channel",
+                    )
+                    if one_id == cfg.dest:
+                        entry = dict(sched["dest_settings"].get(str(one_id), {}))
+                        entry["enabled"] = True
+                        sched["dest_settings"][str(one_id)] = entry
+                    elif one_id not in sched["dests"]:
+                        sched["dests"].append(one_id)
                 sched["enabled"] = True
                 store.set("schedule", sched)
                 return format_schedule_status(sched, cfg.dest)
@@ -975,6 +1063,7 @@ def command(store, cfg, text, resolved_bot=None, actor_id=None):
             "\n/watermark @FreeDish1 | pos bottom-right | on|off"
             "\n/watch on|off|status"
             "\n/schedule every 30m | quiet 00:00 06:00 | dest add -100ID"
+            "\n/set_forward_config -100CH1 -100CH2 ..."
             "\n/route bot @bot -100DEST... | source -100SRC @bot"
             "\n/admin add|remove USER_ID"
         )
@@ -1015,17 +1104,30 @@ def command(store, cfg, text, resolved_bot=None, actor_id=None):
     if cmd == "/update":
         current = store.get("update", {})
         if args == ["status"]:
-            if current.get("state") in ("requested", "running", "replacing"):
+            if current.get("state") in ("requested", "check", "running", "replacing"):
                 return "Update: " + current["state"]
             return "Update: " + (
                 current.get("message") or current.get("state") or "idle"
             )
+        if args == ["check"]:
+            require(
+                current.get("state") not in ("requested", "check", "running", "replacing"),
+                "Update already running",
+            )
+            store.set(
+                "update",
+                {
+                    "state": "check",
+                    "id": uuid.uuid4().hex,
+                },
+            )
+            return "Checking GitHub for new updates..."
         if args == ["cancel"]:
             store.cancel_requested_update()
             return "Waiting update cancelled"
-        require(not args, "Use /update, /update status or /update cancel")
+        require(not args, "Use /update, /update check, /update status or /update cancel")
         require(
-            current.get("state") not in ("requested", "running", "replacing"),
+            current.get("state") not in ("requested", "check", "running", "replacing"),
             "Update already running",
         )
         store.set(
@@ -1036,7 +1138,7 @@ def command(store, cfg, text, resolved_bot=None, actor_id=None):
                 "previous_paused": bool(store.get("paused")),
             },
         )
-        return "Update requested. Queue waits until the update finishes."
+        return "Update requested. Pulling latest code from GitHub and restarting..."
     if cmd == "/filebot":
         bots = store.get("bots", {})
         selected = store.get("selected")
@@ -1719,17 +1821,59 @@ async def main():
                             "expected channel",
                         )
                         await worker.admin(channel, "me")
-                if len(parts) == 4 and [cmd_head, sub_head] == ["/schedule", "dest"] and parts[2].lower() == "add":
-                    try:
-                        extra_ch = int(parts[3])
-                    except ValueError:
-                        raise Invalid("invalid channel ID")
-                    extra_chat = await client.get_chat(extra_ch)
+                if len(parts) >= 4 and [cmd_head, sub_head] == ["/schedule", "dest"] and parts[2].lower() == "add":
+                    extra_tokens = []
+                    for tok in parts[3:]:
+                        extra_tokens.extend(t.strip() for t in tok.split(",") if t.strip())
+                    for tok in extra_tokens:
+                        try:
+                            extra_ch = int(tok)
+                        except ValueError:
+                            raise Invalid("invalid channel ID")
+                        extra_chat = await client.get_chat(extra_ch)
+                        require(
+                            extra_chat.type == enums.ChatType.CHANNEL and extra_chat.id == extra_ch,
+                            "expected channel",
+                        )
+                        await worker.admin(extra_ch, "me")
+                if cmd_head == "/set_forward_config" and len(parts) >= 2:
+                    raw_fc = []
+                    for tok in parts[1:]:
+                        raw_fc.extend(t.strip() for t in tok.split(",") if t.strip())
+                    prefix_bot = [raw_fc.pop(0)] if raw_fc and raw_fc[0].startswith("@") else []
+                    ok_tokens = []
+                    skipped_notes = []
+                    for tok in raw_fc:
+                        try:
+                            fc_id = int(tok)
+                        except ValueError:
+                            skipped_notes.append(f"{tok} (invalid ID)")
+                            continue
+                        if fc_id >= -(10**12):
+                            skipped_notes.append(f"{tok} (must start with -100)")
+                            continue
+                        try:
+                            fc_chat = await client.get_chat(fc_id)
+                            require(
+                                fc_chat.type == enums.ChatType.CHANNEL and fc_chat.id == fc_id,
+                                "not a channel",
+                            )
+                            await worker.admin(fc_id, "me")
+                            ok_tokens.append(str(fc_id))
+                        except Exception as exc:  # noqa: BLE001 - report per-channel skip cleanly
+                            detail = str(exc) if isinstance(exc, Invalid) else type(exc).__name__
+                            skipped_notes.append(f"{fc_id} ({detail})")
                     require(
-                        extra_chat.type == enums.ChatType.CHANNEL and extra_chat.id == extra_ch,
-                        "expected channel",
+                        ok_tokens,
+                        "No valid channels found: " + (", ".join(skipped_notes) or "none"),
                     )
-                    await worker.admin(extra_ch, "me")
+                    effective_text = " ".join(["/set_forward_config", *prefix_bot, *ok_tokens])
+                    if skipped_notes:
+                        auto_added_skip_note = "Skipped (admin/ID issue): " + ", ".join(skipped_notes)
+                    else:
+                        auto_added_skip_note = ""
+                else:
+                    auto_added_skip_note = ""
                 if cmd_head == "/route" and sub_head == "bot" and len(parts) >= 4:
                     mode_tok = parts[3].lower()
                     ch_tokens = (
@@ -1776,6 +1920,8 @@ async def main():
                         response += "\nAuto-added source(s): " + ", ".join(
                             map(str, auto_added)
                         )
+                    if auto_added_skip_note:
+                        response += "\n" + auto_added_skip_note
                     if parts and parts[0] in ("/queue", "/update"):
                         response_markup = markup_for_command(
                             store, effective_text, is_owner=is_owner
@@ -1789,7 +1935,7 @@ async def main():
         try:
             reply_banner = (
                 banner_for_command(effective_text)
-                if response_markup is not None or (parts and parts[0].lower().split("@", 1)[0] in ("/start", "/settings", "/queue", "/batch", "/admin", "/login", "/logout", "/filebot", "/update", "/watermark", "/watch", "/schedule", "/route"))
+                if response_markup is not None or (parts and parts[0].lower().split("@", 1)[0] in ("/start", "/settings", "/queue", "/batch", "/admin", "/login", "/logout", "/filebot", "/update", "/watermark", "/watch", "/schedule", "/route", "/set_forward_config"))
                 else None
             )
             await notify(
@@ -2014,6 +2160,15 @@ async def main():
                         update_keyboard(store.get("update", {}).get("state")),
                         banner="admin",
                     )
+                elif data == "update:check":
+                    response = command(store, cfg, "/update check", actor_id=actor)
+                    await query.answer("Checking GitHub")
+                    await edit_panel(
+                        query,
+                        response,
+                        update_keyboard(store.get("update", {}).get("state")),
+                        banner="admin",
+                    )
                 elif data == "update:cancel":
                     response = command(store, cfg, "/update cancel", actor_id=actor)
                     await query.answer("Cancelled")
@@ -2073,7 +2228,7 @@ async def main():
             is_update_msg = False
             async with operation_lock:
                 update = store.get("update", {})
-                if update.get("state") in ("requested", "running", "replacing"):
+                if update.get("state") in ("requested", "check", "running", "replacing"):
                     result = None
                 elif update.get("state") in ("done", "failed"):
                     result = update.get("message") or "Update finished"

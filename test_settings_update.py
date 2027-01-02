@@ -135,8 +135,10 @@ class SettingsTests(unittest.TestCase):
 
     def test_update_git_safety_and_fixed_compose_target(self):
         commands = []
+        merged = False
 
         def fake_run(args, **kwargs):
+            nonlocal merged
             commands.append(args)
             if "get-url" in args:
                 return updater.REPOSITORY
@@ -144,12 +146,22 @@ class SettingsTests(unittest.TestCase):
                 return updater.BRANCH
             if "--porcelain" in args:
                 return ""
-            if "rev-parse" in args:
+            if "merge" in args:
+                merged = True
+                return ""
+            if "rev-parse" in args and "FETCH_HEAD" in args:
                 return "a" * 40
+            if "rev-parse" in args:
+                return "a" * 40 if merged else "0" * 40
+            if "ls-remote" in args:
+                return "b" * 40 + "\trefs/heads/main"
             return ""
 
         with patch.object(updater, "run", side_effect=fake_run):
             self.assertIn("a" * 12, updater.apply_update())
+            check_msg = updater.check_remote_update()
+            self.assertIn("a" * 12, check_msg)
+            self.assertIn("b" * 12, check_msg)
         self.assertIn(
             [
                 "docker",
@@ -165,6 +177,23 @@ class SettingsTests(unittest.TestCase):
             ],
             commands,
         )
+        # /update check runs read-only and finishes as done without replace_self.
+        self.cmd("/update check")
+        with sqlite3.connect(self.db_path) as db:
+            with (
+                patch.object(updater, "check_remote_update", return_value="Already up to date (abc123)."),
+                patch.object(updater, "replace_self") as repl,
+            ):
+                self.assertTrue(updater.process_one(db))
+            repl.assert_not_called()
+            self.assertEqual(updater.read_update(db)["state"], "done")
+            self.assertIn("Already up to date", updater.read_update(db)["message"])
+        # Token redaction inside stderr sanitizer.
+        with patch.dict(os.environ, {"GITHUB_TOKEN": "ghp_supersecret"}):
+            self.assertNotIn(
+                "ghp_supersecret",
+                updater._sanitize_error("fatal: auth failed ghp_supersecret here"),
+            )
         with (
             patch.object(updater, "run", return_value="https://wrong.example/repo"),
             self.assertRaises(updater.UpdateError),

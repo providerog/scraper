@@ -19,6 +19,15 @@ class UpdateError(Exception):
     pass
 
 
+def _sanitize_error(text, limit=160):
+    token = os.environ.get("GITHUB_TOKEN", "")
+    cleaned = (text or "").replace("\r", " ").replace("\n", " ").strip()
+    if token:
+        cleaned = cleaned.replace(token, "***")
+    cleaned = " ".join(cleaned.split())
+    return cleaned[:limit]
+
+
 def run(args, *, capture=False, timeout=900, cwd=None):
     env = os.environ.copy()
     env["GIT_TERMINAL_PROMPT"] = "0"
@@ -31,14 +40,16 @@ def run(args, *, capture=False, timeout=900, cwd=None):
             env=env,
             timeout=timeout,
             stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             check=False,
             text=True,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise UpdateError("Command failed or timed out") from exc
     if result.returncode:
-        raise UpdateError("Command failed: " + " ".join(args[:2]))
+        detail = _sanitize_error(result.stderr)
+        base = "Command failed: " + " ".join(args[:2])
+        raise UpdateError(f"{base} ({detail})" if detail else base)
     return result.stdout.strip() if capture else ""
 
 
@@ -46,16 +57,40 @@ def git(*args, capture=False):
     return run(["git", "-c", "safe.directory=/checkout", *args], capture=capture)
 
 
-def apply_update():
+def _validate_repo():
     if git("remote", "get-url", "origin", capture=True).removesuffix(
         ".git"
     ) != REPOSITORY.removesuffix(".git"):
         raise UpdateError("Unexpected origin; update stopped")
     if git("branch", "--show-current", capture=True) != BRANCH:
         raise UpdateError("Wrong checkout branch; update stopped")
+
+
+def check_remote_update():
+    """Compare local HEAD against origin/main without modifying the checkout or restarting."""
+    _validate_repo()
+    local_head = git("rev-parse", "HEAD", capture=True)
+    ls_out = git("ls-remote", "origin", "refs/heads/" + BRANCH, capture=True)
+    remote_head = ls_out.split()[0] if ls_out else ""
+    if not remote_head:
+        raise UpdateError("Could not read origin/" + BRANCH)
+    if local_head == remote_head:
+        return f"Already up to date ({local_head[:12]})."
+    return (
+        f"New GitHub update available: {local_head[:12]} → {remote_head[:12]}\n"
+        "Send /update to pull and restart automatically."
+    )
+
+
+def apply_update():
+    _validate_repo()
     if git("status", "--porcelain", "--untracked-files=no", capture=True):
         raise UpdateError("Checkout has tracked local changes; update stopped")
+    old_head = git("rev-parse", "HEAD", capture=True)
     git("fetch", "--no-tags", "origin", "refs/heads/" + BRANCH)
+    fetch_head = git("rev-parse", "FETCH_HEAD", capture=True)
+    if old_head and fetch_head and old_head == fetch_head:
+        return "Already up to date: " + old_head[:12]
     git("merge", "--ff-only", "FETCH_HEAD")
     commit = git("rev-parse", "HEAD", capture=True)
     run(["docker", "compose", "build", "updater"])
@@ -223,12 +258,20 @@ def process_one(db):
     with db:
         db.execute("BEGIN IMMEDIATE")
         update = read_update(db)
-        if update.get("state") != "requested":
+        req_state = update.get("state")
+        if req_state not in ("requested", "check"):
             return False
         update["state"] = "running"
         write_update(db, update)
     try:
+        if req_state == "check":
+            message = check_remote_update()
+            finish(db, update["id"], "done", message)
+            return True
         message = apply_update()
+        if message.startswith("Already up to date"):
+            finish(db, update["id"], "done", message)
+            return True
         with db:
             current = read_update(db)
             if current.get("id") != update["id"] or current.get("state") != "running":
