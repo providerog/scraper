@@ -41,7 +41,7 @@ from watermark import DEFAULT_POSITION, DEFAULT_TEXT, POSITIONS, normalize_confi
 from worker import Worker, summary
 
 IST = timezone(timedelta(hours=5, minutes=30))
-BUILD_VERSION = "v2.19"
+BUILD_VERSION = "v2.20"
 OWNER_ONLY_COMMANDS = {"/login", "/logout", "/admin", "/update", "/backup", "/restore"}
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 BANNER_TITLES = {
@@ -54,7 +54,7 @@ BANNER_TITLES = {
 _UI_DIVIDER = "<code>━━━━━━━━━━━━━━━━━━━━</code>"
 _UI_CMD_RE = re.compile(r"(?<![\w/])(/[a-z_]{2,25})\b")
 _UI_LABEL_RE = re.compile(
-    r"^(Build|Time|User session|Mode|Caption|Position|Watermark|Watch|Schedule|Interval|Quiet hours|Channels|Routes|Bot routes|Source routes|Batch progress|Published|Failed IDs|Queue|Sources|Destination|Filebot|Filebots|Admins|Status|Selected|Running|Paused|Backup|Restored|Bot restarted and is now online|Auto-added source\(s\))(?=:|\s|\(|$)",
+    r"^(Build|Time|User session|Mode|Caption|Position|Watermark|Watch|Schedule|Interval|Quiet hours|Channels|Routes|Bot routes|Source routes|Batch progress|Published|Failed IDs|Queue|Source|Sources|Destination|Filebot|Filebots|Admins|Status|Selected|Running|Paused|Backup|Restored|Bot restarted and is now online|Auto-added source\(s\))(?=:|\s|\(|$)",
 )
 
 
@@ -357,7 +357,7 @@ def bot_commands_menu():
         types.BotCommand("start", "Open inline control menu"),
         types.BotCommand("batch", "Queue a range of posts (first last)"),
         types.BotCommand("watch", "Auto-monitor sources (on/off/status)"),
-        types.BotCommand("set_forward_config", "Bulk add destination channels"),
+        types.BotCommand("set_forward_config", "Set source then bulk dest channels"),
         types.BotCommand("schedule", "Post interval, quiet hours, multi-channel"),
         types.BotCommand("route", "Map each bot & source to its channels"),
         types.BotCommand("settings", "Show routes and settings"),
@@ -638,7 +638,7 @@ def command(store, cfg, text, resolved_bot=None, actor_id=None):
     if cmd == "/set_forward_config":
         require(
             args,
-            "Use /set_forward_config -100CH1 -100CH2 ... (or /set_forward_config @bot -100CH1 -100CH2 ...)",
+            "Use /set_forward_config -100SOURCE -100DEST1 [-100DEST2 ...] (or /set_forward_config @bot -100SOURCE -100DEST1 ...)",
         )
         raw_tokens = []
         for tok in args:
@@ -650,11 +650,33 @@ def command(store, cfg, text, resolved_bot=None, actor_id=None):
                 target_bot in store.get("bots", {}),
                 f"unknown bot @{target_bot}; add it with /filebot add first",
             )
-        require(raw_tokens, "Provide at least one -100CHANNEL_ID")
-        reserved = set(cfg.sources) | {db for _, db in cfg.bindings.values()}
+        require(
+            len(raw_tokens) >= 2,
+            "Use /set_forward_config -100SOURCE -100DEST1 [-100DEST2 ...]",
+        )
+        source_tok, dest_tokens = raw_tokens[0], raw_tokens[1:]
+        try:
+            source_id = int(source_tok)
+        except ValueError:
+            raise Invalid(f"invalid source channel ID: {source_tok}")
+        require(source_id < -(10**12), "source channel ID must start with -100")
+        db_ids = {db for _, db in cfg.bindings.values()}
+        require(source_id not in db_ids, "source channel conflicts with a database channel")
+        sched = normalize_schedule(store.get("schedule"))
+        bot_dests = get_bot_dests(store)
+        existing_dests = set(sched["dests"]) | {
+            cid for ids in bot_dests.values() for cid in ids
+        }
+        if cfg.dest is not None:
+            existing_dests.add(cfg.dest)
+        require(
+            source_id not in existing_dests,
+            f"source channel {source_id} conflicts with an existing destination channel",
+        )
+        reserved = set(cfg.sources) | {source_id} | db_ids
         valid_ids = []
         bad_tokens = []
-        for tok in raw_tokens:
+        for tok in dest_tokens:
             try:
                 cid = int(tok)
             except ValueError:
@@ -669,8 +691,13 @@ def command(store, cfg, text, resolved_bot=None, actor_id=None):
             if cid not in valid_ids:
                 valid_ids.append(cid)
         require(valid_ids, "No valid destination channels found: " + ", ".join(bad_tokens))
+        source_added = source_id not in cfg.sources
         if target_bot:
-            bot_dests = get_bot_dests(store)
+            if source_added:
+                set_routes(store, cfg, sources=sorted(cfg.sources | {source_id}))
+            src_routes = get_source_routes(store)
+            src_routes[str(source_id)] = target_bot
+            store.set("source_routes", src_routes)
             cur = list(bot_dests.get(target_bot, []))
             added, existed = [], []
             for cid in valid_ids:
@@ -682,6 +709,9 @@ def command(store, cfg, text, resolved_bot=None, actor_id=None):
             bot_dests[target_bot] = cur
             store.set("bot_dests", bot_dests)
             lines = [f"Forward config updated for @{target_bot}:"]
+            lines.append(
+                f"Source: {source_id} ({'added' if source_added else 'already set'}) → @{target_bot}"
+            )
             lines.append(f"Added: {len(added)} ({', '.join(map(str, added)) or 'none'})")
             if existed:
                 lines.append(f"Already set: {len(existed)}")
@@ -689,14 +719,18 @@ def command(store, cfg, text, resolved_bot=None, actor_id=None):
                 lines.append(f"Skipped: {', '.join(bad_tokens)}")
             lines.append(format_routes_status(store, cfg))
             return "\n".join(lines)
-        sched = normalize_schedule(store.get("schedule"))
         added, existed = [], []
+        route_changes = {}
+        if source_added:
+            route_changes["sources"] = sorted(cfg.sources | {source_id})
         if cfg.dest is None:
-            set_routes(store, cfg, dest=valid_ids[0])
+            route_changes["dest"] = valid_ids[0]
             added.append(valid_ids[0])
             rest = valid_ids[1:]
         else:
             rest = valid_ids
+        if route_changes:
+            set_routes(store, cfg, **route_changes)
         for cid in rest:
             if cid == cfg.dest or cid in sched["dests"]:
                 existed.append(cid)
@@ -705,7 +739,8 @@ def command(store, cfg, text, resolved_bot=None, actor_id=None):
                 added.append(cid)
         sched["enabled"] = True
         store.set("schedule", sched)
-        lines = [f"Forward config updated (Scheduler ON):"]
+        lines = ["Forward config updated (Scheduler ON):"]
+        lines.append(f"Source: {source_id} ({'added' if source_added else 'already set'})")
         lines.append(f"Added: {len(added)} ({', '.join(map(str, added)) or 'none'})")
         if existed:
             lines.append(f"Already set: {len(existed)}")
@@ -1077,7 +1112,7 @@ def command(store, cfg, text, resolved_bot=None, actor_id=None):
             "\n/watermark @FreeDish1 | pos bottom-right | on|off"
             "\n/watch on|off|status"
             "\n/schedule every 30m | quiet 00:00 06:00 | dest add -100ID"
-            "\n/set_forward_config -100CH1 -100CH2 ..."
+            "\n/set_forward_config -100SOURCE -100DEST1 -100DEST2 ..."
             "\n/route bot @bot -100DEST... | source -100SRC @bot"
             "\n/admin add|remove USER_ID"
             "\n/backup • /restore (reply to .json)"
@@ -1944,9 +1979,20 @@ async def main():
                     for tok in parts[1:]:
                         raw_fc.extend(t.strip() for t in tok.split(",") if t.strip())
                     prefix_bot = [raw_fc.pop(0)] if raw_fc and raw_fc[0].startswith("@") else []
+                    require(
+                        len(raw_fc) >= 2,
+                        "Use /set_forward_config -100SOURCE -100DEST1 [-100DEST2 ...]",
+                    )
+                    src_tok, dest_fc_tokens = raw_fc[0], raw_fc[1:]
+                    try:
+                        fc_src_id = int(src_tok)
+                    except ValueError:
+                        raise Invalid(f"invalid source channel ID: {src_tok}")
+                    require(fc_src_id < -(10**12), "source channel ID must start with -100")
+                    await worker.check_source(fc_src_id)
                     ok_tokens = []
                     skipped_notes = []
-                    for tok in raw_fc:
+                    for tok in dest_fc_tokens:
                         try:
                             fc_id = int(tok)
                         except ValueError:
@@ -1968,9 +2014,9 @@ async def main():
                             skipped_notes.append(f"{fc_id} ({detail})")
                     require(
                         ok_tokens,
-                        "No valid channels found: " + (", ".join(skipped_notes) or "none"),
+                        "No valid destination channels found: " + (", ".join(skipped_notes) or "none"),
                     )
-                    effective_text = " ".join(["/set_forward_config", *prefix_bot, *ok_tokens])
+                    effective_text = " ".join(["/set_forward_config", *prefix_bot, str(fc_src_id), *ok_tokens])
                     if skipped_notes:
                         auto_added_skip_note = "Skipped (admin/ID issue): " + ", ".join(skipped_notes)
                     else:

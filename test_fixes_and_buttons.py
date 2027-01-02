@@ -1622,7 +1622,7 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
     async def test_batch_stats_retry_failed_and_watch_command(self):
         from mapping import Invalid
 
-        self.assertEqual(app.BUILD_VERSION, "v2.19")
+        self.assertEqual(app.BUILD_VERSION, "v2.20")
         cmds = {c.command for c in app.bot_commands_menu()}
         self.assertIn("watch", cmds)
         self.assertTrue(app._is_transient_failure("FloodWait (30s)"))
@@ -2231,12 +2231,20 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(tg.posts[1][2]), 2)
 
     async def test_set_forward_config_and_update_check(self):
+        from mapping import Invalid
+
         self.assertIn("set_forward_config", {c.command for c in app.bot_commands_menu()})
+        # Only 1 ID (missing destinations) must be rejected.
+        with self.assertRaises(Invalid):
+            app.command(self.store, self.cfg, "/set_forward_config -1003912236286")
+        # First ID is source; remaining IDs are bulk destinations.
         res = app.command(
             self.store,
             self.cfg,
-            "/set_forward_config -1003912236286 -1003579804200 -1003425793197, -1005759435467 -1006055996770 -1001234567890",
+            "/set_forward_config -1008888888881 -1003912236286 -1003579804200 -1003425793197, -1005759435467 -1006055996770 -1001234567890",
         )
+        self.assertIn("Source: -1008888888881 (added)", res)
+        self.assertIn(-1008888888881, self.cfg.sources)
         self.assertIn("Added: 5", res)
         self.assertIn("Skipped:", res)
         self.assertIn("-1001234567890", res)
@@ -2252,14 +2260,22 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(self.store.get("schedule")["enabled"])
 
-        # Per-bot bulk config
+        # Per-bot bulk config: first ID is source (also mapped in source_routes), rest are bot_dests.
         app.command(self.store, self.cfg, "/filebot add @ExampleBot -1001234567892", 111)
+        # Source conflicting with DB or existing destination is rejected.
+        with self.assertRaises(Invalid):
+            app.command(self.store, self.cfg, "/set_forward_config -1001234567892 -1007000000009")
+        with self.assertRaises(Invalid):
+            app.command(self.store, self.cfg, "/set_forward_config -1003912236286 -1007000000009")
         res2 = app.command(
             self.store,
             self.cfg,
-            "/set_forward_config @ExampleBot -1003912236286 -1003579804200",
+            "/set_forward_config @ExampleBot -1008888888882 -1003912236286 -1003579804200",
         )
         self.assertIn("for @examplebot", res2)
+        self.assertIn("Source: -1008888888882 (added) → @examplebot", res2)
+        self.assertIn(-1008888888882, self.cfg.sources)
+        self.assertEqual(app.get_source_routes(self.store)["-1008888888882"], "examplebot")
         self.assertEqual(
             app.get_bot_dests(self.store)["examplebot"],
             [-1003912236286, -1003579804200],
@@ -2289,7 +2305,7 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
         app.command(self.store, self.cfg, "/filebot add @CorningBot -1001234567898", 333)
         app.command(self.store, self.cfg, "/filebot add @MeloniBot -1001234567899", 444)
         app.command(self.store, self.cfg, "/filebot use @CorningBot")
-        app.command(self.store, self.cfg, "/set_forward_config -1003912236286 -1003579804200")
+        app.command(self.store, self.cfg, "/set_forward_config -1001234567890 -1003912236286 -1003579804200")
         app.command(self.store, self.cfg, "/schedule every 45m")
         app.command(self.store, self.cfg, "/schedule quiet 00:00 06:00")
         app.command(self.store, self.cfg, "/schedule dest every -1003912236286 90m")

@@ -59,7 +59,7 @@ Keep `.env` and `data/` out of Git.
 - `/schedule every 30m` (or `2h`, `1h30m`, `off`) — set global gap between posts
 - `/schedule quiet 00:00 06:00` (or `off`) — pause posting during quiet hours (IST)
 - `/schedule dest add|remove|on|off -100CHANNEL_ID [...]` — add (supports multiple IDs), remove, or toggle extra destination channels
-- `/set_forward_config -100CH1 -100CH2 ...` — bulk-add multiple destination channels in one command (spaces, commas, or newlines; prefix with `@bot` to assign exclusively to that bot)
+- `/set_forward_config -100SOURCE -100DEST1 -100DEST2 ...` — set the **source channel (first ID)** and bulk-add multiple destination channels in one command (spaces, commas, or newlines; prefix with `@bot` to assign both the source route and destination channels exclusively to that bot)
 - `/schedule dest every -100CHANNEL_ID 60m|default` — per-channel posting interval
 - `/schedule dest quiet -100CHANNEL_ID 00:00 06:00|default` — per-channel quiet hours (IST)
 - `/mode auto|preview` — `auto` (default) publishes straight to destination; `preview` waits for `/confirm ID`
