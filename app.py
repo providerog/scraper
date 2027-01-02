@@ -7,6 +7,7 @@ import io
 import logging
 import os
 import re
+import tempfile
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -16,6 +17,14 @@ from types import SimpleNamespace
 import qrcode
 from pyrogram import Client, enums, errors, filters, idle, types
 
+from backup import (
+    MAX_BACKUP_BYTES,
+    apply_backup,
+    export_backup,
+    format_backup_summary,
+    parse_backup_bytes,
+    serialize_backup,
+)
 from mapping import Invalid, require
 from media_transfer import clear_interrupted_downloads
 from queue_store import ACTIVE, LINK, Store, expand_batch_links
@@ -32,8 +41,8 @@ from watermark import DEFAULT_POSITION, DEFAULT_TEXT, POSITIONS, normalize_confi
 from worker import Worker, summary
 
 IST = timezone(timedelta(hours=5, minutes=30))
-BUILD_VERSION = "v2.18"
-OWNER_ONLY_COMMANDS = {"/login", "/logout", "/admin", "/update"}
+BUILD_VERSION = "v2.19"
+OWNER_ONLY_COMMANDS = {"/login", "/logout", "/admin", "/update", "/backup", "/restore"}
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 BANNER_TITLES = {
     "home": "✦ ᴄᴏʀɴɪɴɢ ᴄᴏɴᴛʀᴏʟ ʜᴜʙ",
@@ -45,7 +54,7 @@ BANNER_TITLES = {
 _UI_DIVIDER = "<code>━━━━━━━━━━━━━━━━━━━━</code>"
 _UI_CMD_RE = re.compile(r"(?<![\w/])(/[a-z_]{2,25})\b")
 _UI_LABEL_RE = re.compile(
-    r"^(Build|Time|User session|Mode|Caption|Position|Watermark|Watch|Schedule|Interval|Quiet hours|Channels|Routes|Bot routes|Source routes|Batch progress|Published|Failed IDs|Queue|Sources|Destination|Filebot|Filebots|Admins|Status|Selected|Running|Paused|Bot restarted and is now online|Auto-added source\(s\))(?=:|\s|\(|$)",
+    r"^(Build|Time|User session|Mode|Caption|Position|Watermark|Watch|Schedule|Interval|Quiet hours|Channels|Routes|Bot routes|Source routes|Batch progress|Published|Failed IDs|Queue|Sources|Destination|Filebot|Filebots|Admins|Status|Selected|Running|Paused|Backup|Restored|Bot restarted and is now online|Auto-added source\(s\))(?=:|\s|\(|$)",
 )
 
 
@@ -63,7 +72,7 @@ def banner_for_command(text):
         return "queue"
     if cmd in ("/login", "/logout"):
         return "login"
-    if cmd in ("/admin", "/filebot", "/update"):
+    if cmd in ("/admin", "/filebot", "/update", "/backup", "/restore"):
         return "admin"
     return None
 
@@ -277,8 +286,11 @@ def settings_keyboard(is_owner=True):
         rows.append(
             [
                 types.InlineKeyboardButton("◈ ᴀᴅᴍɪɴs", callback_data="admin:list"),
-                types.InlineKeyboardButton("↻ ʀᴇғʀᴇsʜ", callback_data="settings:refresh"),
+                types.InlineKeyboardButton("▸ ʙᴀᴄᴋᴜᴘ", callback_data="backup:export"),
             ]
+        )
+        rows.append(
+            [types.InlineKeyboardButton("↻ ʀᴇғʀᴇsʜ", callback_data="settings:refresh")]
         )
     else:
         rows.append(
@@ -325,7 +337,7 @@ def markup_for_command(store, text, is_owner=True):
     sub = args[1:]
     if cmd == "/start":
         return menu_keyboard(is_owner=is_owner)
-    if cmd in ("/settings", "/source", "/destination", "/position", "/mode", "/caption", "/admin", "/filebot", "/watch", "/set_forward_config"):
+    if cmd in ("/settings", "/source", "/destination", "/position", "/mode", "/caption", "/admin", "/filebot", "/watch", "/set_forward_config", "/backup", "/restore"):
         return settings_keyboard(is_owner=is_owner)
     if cmd == "/queue" and (
         not sub or sub in (["done"], ["pause"], ["resume"], ["retryfailed"], ["retry-failed"])
@@ -360,6 +372,8 @@ def bot_commands_menu():
         types.BotCommand("login", "Connect Telegram user account (owner)"),
         types.BotCommand("logout", "Disconnect user account (owner)"),
         types.BotCommand("admin", "Manage authorized admins (owner)"),
+        types.BotCommand("backup", "Export non-secret config JSON (owner)"),
+        types.BotCommand("restore", "Restore config JSON by reply/caption (owner)"),
         types.BotCommand("update", "Update deployment from GitHub (owner)"),
     ]
 
@@ -618,7 +632,7 @@ def command(store, cfg, text, resolved_bot=None, actor_id=None):
     if cmd == "/start":
         return (
             "/login • /login qr • /logout • /settings • /source • /destination • "
-            "/position • /mode • /caption • /watermark • /watch • /schedule • /set_forward_config • /route • /filebot • /queue • /batch • /admin • /update\n"
+            "/position • /mode • /caption • /watermark • /watch • /schedule • /set_forward_config • /route • /filebot • /queue • /batch • /admin • /backup • /restore • /update\n"
             "Send private post links directly (auto-publishes without confirm) or use /batch <first_link> <last_link>."
         )
     if cmd == "/set_forward_config":
@@ -1066,6 +1080,7 @@ def command(store, cfg, text, resolved_bot=None, actor_id=None):
             "\n/set_forward_config -100CH1 -100CH2 ..."
             "\n/route bot @bot -100DEST... | source -100SRC @bot"
             "\n/admin add|remove USER_ID"
+            "\n/backup • /restore (reply to .json)"
         )
     if cmd == "/source":
         require(
@@ -1593,8 +1608,32 @@ async def main():
                 except Exception:
                     pass
 
+    async def send_config_backup(chat_id):
+        payload = export_backup(store, cfg, build_version=BUILD_VERSION)
+        raw = serialize_backup(payload)
+        stamp = datetime.now(IST).strftime("%Y%m%d-%H%M%S")
+        filename = f"corning-backup-{stamp}.json"
+        summary_text = format_backup_summary(payload["data"], prefix="Backup")
+        caption_text = (
+            f"{summary_text}\n\n"
+            "No tokens, API keys, or user session included.\n"
+            "Reply to this file with /restore to reload on any VPS."
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / filename
+            path.write_bytes(raw)
+            await client.send_document(
+                chat_id,
+                str(path),
+                caption=caption_text[:1024],
+                file_name=filename,
+            )
+
     @client.on_message(
-        filters.private & authorized_filter & filters.text & filters.incoming
+        filters.private
+        & authorized_filter
+        & (filters.text | filters.document)
+        & filters.incoming
     )
     async def handle(_, m):
         nonlocal qr_task
@@ -1606,10 +1645,16 @@ async def main():
                 resolved_bot = None
                 auto_added = []
                 in_owner_login = is_owner and bool(user_session.stage)
+                msg_text = m.text if m.text is not None else (m.caption or "")
+                # Ignore plain document uploads that are not /restore commands (unless in login flow).
+                if m.text is None and not in_owner_login:
+                    doc_cmd = msg_text.strip().split()[0].lower().split("@", 1)[0] if msg_text.strip() else ""
+                    if doc_cmd != "/restore":
+                        return
                 effective_text = (
-                    m.text
+                    msg_text
                     if in_owner_login
-                    else BUTTON_COMMANDS.get(m.text.strip(), m.text)
+                    else BUTTON_COMMANDS.get(msg_text.strip(), msg_text)
                 )
                 parts = effective_text.split()
                 if parts:
@@ -1635,6 +1680,8 @@ async def main():
                         raise Invalid(
                             "Could not delete the login message; login cancelled. Delete it manually."
                         )
+                    if m.text is None:
+                        raise Invalid("Send login reply as text or /login cancel.")
                     response = await user_session.reply(m.text)
                 elif is_owner and parts == ["/login"]:
                     response = await user_session.begin()
@@ -1649,6 +1696,65 @@ async def main():
                 if response is not None:
                     await notify(response, chat_id=actor)
                     return
+
+                cmd_head = parts[0].lower().split("@", 1)[0] if parts else ""
+                sub_head = parts[1].lower() if len(parts) > 1 else ""
+
+                if cmd_head == "/backup":
+                    require(is_owner, "owner only")
+                    await send_config_backup(actor)
+                    return
+
+                if cmd_head == "/restore":
+                    require(is_owner, "owner only")
+                    reply_msg = getattr(m, "reply_to_message", None)
+                    doc = getattr(m, "document", None) or (
+                        getattr(reply_msg, "document", None) if reply_msg else None
+                    )
+                    target_msg = m if getattr(m, "document", None) else reply_msg
+                    require(
+                        doc is not None,
+                        "Reply to a .json backup file with /restore (or upload it with caption /restore).",
+                    )
+                    doc_name = str(getattr(doc, "file_name", "") or "")
+                    doc_mime = str(getattr(doc, "mime_type", "") or "").lower()
+                    require(
+                        doc_name.lower().endswith(".json") or doc_mime == "application/json",
+                        "Backup file must be a .json file.",
+                    )
+                    doc_size = int(getattr(doc, "file_size", 0) or 0)
+                    require(
+                        doc_size <= MAX_BACKUP_BYTES,
+                        "Backup file exceeds 256 KB limit.",
+                    )
+                    with tempfile.TemporaryDirectory() as tmpdir:
+                        dl_path = Path(tmpdir) / "restore.json"
+                        saved = await client.download_media(target_msg, file_name=str(dl_path))
+                        require(saved, "Failed to download backup file.")
+                        actual_path = Path(saved)
+                        require(
+                            actual_path.stat().st_size <= MAX_BACKUP_BYTES,
+                            "Backup file exceeds 256 KB limit.",
+                        )
+                        raw_bytes = actual_path.read_bytes()
+                    validated = parse_backup_bytes(
+                        raw_bytes,
+                        owner_id=cfg.owner,
+                        validate_routes_fn=validate_routes,
+                    )
+                    summary_msg = apply_backup(
+                        store, cfg, validated, load_routes_fn=load_routes
+                    )
+                    if not (user_session.client and user_session.client.is_initialized):
+                        summary_msg += "\n\nNote: User session is offline — run /login or /login qr to reconnect."
+                    await notify(
+                        summary_msg,
+                        reply_markup=settings_keyboard(is_owner=True),
+                        chat_id=actor,
+                        banner="admin",
+                    )
+                    return
+
                 pending_picks = dict(store.get("pending_bot_pick") or {})
                 actor_key = str(actor)
                 pending = pending_picks.get(actor_key)
@@ -1656,9 +1762,6 @@ async def main():
                     pending_picks.pop(actor_key, None)
                     store.set("pending_bot_pick", pending_picks)
                     pending = None
-
-                cmd_head = parts[0].lower().split("@", 1)[0] if parts else ""
-                sub_head = parts[1].lower() if len(parts) > 1 else ""
 
                 if pending and (not effective_text.strip().startswith("/") or cmd_head == "/cancel"):
                     if cmd_head == "/cancel":
@@ -1935,7 +2038,7 @@ async def main():
         try:
             reply_banner = (
                 banner_for_command(effective_text)
-                if response_markup is not None or (parts and parts[0].lower().split("@", 1)[0] in ("/start", "/settings", "/queue", "/batch", "/admin", "/login", "/logout", "/filebot", "/update", "/watermark", "/watch", "/schedule", "/route", "/set_forward_config"))
+                if response_markup is not None or (parts and parts[0].lower().split("@", 1)[0] in ("/start", "/settings", "/queue", "/batch", "/admin", "/login", "/logout", "/filebot", "/update", "/watermark", "/watch", "/schedule", "/route", "/set_forward_config", "/backup", "/restore"))
                 else None
             )
             await notify(
@@ -2173,6 +2276,10 @@ async def main():
                     response = command(store, cfg, "/update cancel", actor_id=actor)
                     await query.answer("Cancelled")
                     await edit_panel(query, response, update_keyboard(), banner="admin")
+                elif data == "backup:export":
+                    require(is_owner, "owner only")
+                    await query.answer("Sending backup")
+                    await send_config_backup(actor)
                 else:
                     await query.answer("Unknown action", show_alert=True)
         except Invalid as e:

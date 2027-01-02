@@ -1622,7 +1622,7 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
     async def test_batch_stats_retry_failed_and_watch_command(self):
         from mapping import Invalid
 
-        self.assertEqual(app.BUILD_VERSION, "v2.18")
+        self.assertEqual(app.BUILD_VERSION, "v2.19")
         cmds = {c.command for c in app.bot_commands_menu()}
         self.assertIn("watch", cmds)
         self.assertTrue(app._is_transient_failure("FloodWait (30s)"))
@@ -2278,3 +2278,265 @@ class ButtonAndFixTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Checking GitHub", msg)
         self.assertEqual(self.store.get("update")["state"], "check")
         self.assertEqual(app.command(self.store, self.cfg, "/update status", actor_id=1), "Update: check")
+
+    async def test_backup_and_restore_module(self):
+        import json
+        from types import SimpleNamespace
+        import backup
+        from mapping import Invalid
+
+        # Populate full config plus ephemeral/runtime keys that must never appear in backup.
+        app.command(self.store, self.cfg, "/filebot add @CorningBot -1001234567898", 333)
+        app.command(self.store, self.cfg, "/filebot add @MeloniBot -1001234567899", 444)
+        app.command(self.store, self.cfg, "/filebot use @CorningBot")
+        app.command(self.store, self.cfg, "/set_forward_config -1003912236286 -1003579804200")
+        app.command(self.store, self.cfg, "/schedule every 45m")
+        app.command(self.store, self.cfg, "/schedule quiet 00:00 06:00")
+        app.command(self.store, self.cfg, "/schedule dest every -1003912236286 90m")
+        app.command(self.store, self.cfg, "/route bot @CorningBot -1003912236286")
+        app.command(self.store, self.cfg, "/route source -1001234567890 @MeloniBot")
+        app.command(self.store, self.cfg, "/caption keep")
+        app.command(self.store, self.cfg, "/mode preview")
+        app.command(self.store, self.cfg, "/position before")
+        app.command(self.store, self.cfg, "/watermark @MyPromo")
+        app.command(self.store, self.cfg, "/watch off")
+        app.command(self.store, self.cfg, "/admin add 777", actor_id=1)
+
+        sched = self.store.get("schedule")
+        sched["last_post_at"] = {"-1003912236286": 123456.0}
+        self.store.set("schedule", sched)
+        self.store.set("paused", True)
+        self.store.set("update", {"state": "done", "message": "old"})
+        self.store.set("watch_cursors", {"-1001234567890": 99})
+        self.store.set("pending_bot_pick", {"1": {"links": []}})
+
+        payload = backup.export_backup(self.store, self.cfg, build_version=app.BUILD_VERSION)
+        raw = backup.serialize_backup(payload)
+        raw_text = raw.decode("utf-8")
+        self.assertEqual(payload["format"], backup.BACKUP_FORMAT)
+        self.assertEqual(payload["data"]["schedule"]["last_post_at"], {})
+        for forbidden in ("watch_cursors", "pending_bot_pick", "BOT_TOKEN", "session_string"):
+            self.assertNotIn(forbidden, raw_text)
+
+        # Round-trip restore into a completely fresh Store and cfg.
+        with tempfile.TemporaryDirectory() as directory:
+            fresh_store = Store(str(Path(directory) / "fresh.sqlite"))
+            self.addCleanup(fresh_store.sql.close)
+            fresh_cfg = SimpleNamespace(
+                owner=1,
+                sources=set(),
+                dest=None,
+                bindings={},
+                position="after",
+                mode="auto",
+                caption_mode="replace",
+            )
+            fresh_store.set(
+                "scheduled_deliveries",
+                [
+                    {"job_id": 1, "bot": "corningbot", "dest": -1003912236286},
+                    {"job_id": 2, "bot": "corningbot", "dest": -1009999999999},
+                ],
+            )
+            validated = backup.parse_backup_bytes(
+                raw, owner_id=fresh_cfg.owner, validate_routes_fn=app.validate_routes
+            )
+            summary_msg = backup.apply_backup(
+                fresh_store, fresh_cfg, validated, load_routes_fn=app.load_routes
+            )
+            self.assertIn("Restored: 2 bot(s)", summary_msg)
+            self.assertEqual(fresh_store.get("selected"), "corningbot")
+            self.assertEqual(fresh_store.get("admins"), [777])
+            self.assertEqual(fresh_store.get("mode"), "preview")
+            self.assertEqual(fresh_store.get("caption_mode"), "keep")
+            self.assertFalse(fresh_store.get("watch_enabled"))
+            self.assertEqual(fresh_store.get("watermark")["text"], "@MyPromo")
+            self.assertEqual(fresh_cfg.position, "before")
+            self.assertEqual(fresh_cfg.sources, {-1001234567890})
+            self.assertEqual(app.get_bot_dests(fresh_store)["corningbot"], [-1003912236286])
+            self.assertEqual(app.get_source_routes(fresh_store)["-1001234567890"], "melonibot")
+            self.assertEqual(fresh_store.get("schedule")["interval_minutes"], 45)
+            self.assertEqual(fresh_store.get("schedule")["quiet_start"], "00:00")
+            self.assertEqual(fresh_store.get("schedule")["dest_settings"]["-1003912236286"]["interval_minutes"], 90)
+            self.assertEqual(fresh_store.get("pending_bot_pick"), {})
+            # Orphan delivery for unconfigured channel is pruned.
+            self.assertEqual(
+                fresh_store.get("scheduled_deliveries"),
+                [{"job_id": 1, "bot": "corningbot", "dest": -1003912236286}],
+            )
+
+        # Reject tampered/invalid backups cleanly.
+        bad_secret = dict(payload, data=dict(payload["data"], bot_token="leak"))
+        with self.assertRaises(Invalid):
+            backup.parse_backup_bytes(json.dumps(bad_secret).encode("utf-8"))
+
+        bad_fmt = dict(payload, format="other-bot")
+        with self.assertRaises(Invalid):
+            backup.parse_backup_bytes(json.dumps(bad_fmt).encode("utf-8"))
+
+        bad_overlap = json.loads(raw_text)
+        bad_overlap["data"]["routes"]["dest"] = -1001234567898  # same as DB channel
+        with self.assertRaises(Invalid):
+            backup.parse_backup_bytes(
+                json.dumps(bad_overlap).encode("utf-8"),
+                validate_routes_fn=app.validate_routes,
+            )
+
+        with self.assertRaises(Invalid):
+            backup.parse_backup_bytes(b"x" * (backup.MAX_BACKUP_BYTES + 1))
+
+        # Owner-only button visibility & menu entries.
+        cmds = {c.command for c in app.bot_commands_menu()}
+        self.assertIn("backup", cmds)
+        self.assertIn("restore", cmds)
+        owner_kb = app.settings_keyboard(is_owner=True)
+        await owner_kb.write(None)
+        owner_cbs = [btn.callback_data for row in owner_kb.inline_keyboard for btn in row]
+        self.assertIn("backup:export", owner_cbs)
+        admin_kb = app.settings_keyboard(is_owner=False)
+        await admin_kb.write(None)
+        admin_cbs = [btn.callback_data for row in admin_kb.inline_keyboard for btn in row]
+        self.assertNotIn("backup:export", admin_cbs)
+
+    async def test_dispatcher_backup_and_restore_owner_only(self):
+        class SyntheticMsg:
+            def __init__(self, user_id, text=None, caption=None, doc=None, reply_doc=None):
+                self.user_id = user_id
+                self.text = text
+                self.caption = caption
+                self.doc = doc
+                self.reply_doc = reply_doc
+
+        exported_docs = []
+        sends = []
+        exported_event = asyncio.Event()
+        done = asyncio.Event()
+        backup_bytes_holder = []
+
+        async def feed_updates(client):
+            # 1) Non-owner denied /backup
+            client.dispatcher.updates_queue.put_nowait((SyntheticMsg(99, text="/backup"), {}, {}))
+            # 2) Owner exports /backup
+            client.dispatcher.updates_queue.put_nowait((SyntheticMsg(1, text="/backup"), {}, {}))
+            await asyncio.wait_for(exported_event.wait(), timeout=3)
+            doc_obj = types.Document(
+                file_id="f1",
+                file_unique_id="u1",
+                file_name="corning-backup.json",
+                mime_type="application/json",
+                file_size=len(backup_bytes_holder[0]),
+            )
+            # 3) Owner restores via reply
+            client.dispatcher.updates_queue.put_nowait(
+                (SyntheticMsg(1, text="/restore", reply_doc=doc_obj), {}, {})
+            )
+            # 4) Owner restores via document caption
+            client.dispatcher.updates_queue.put_nowait(
+                (SyntheticMsg(1, caption="/restore", doc=doc_obj), {}, {})
+            )
+
+        async def start(client):
+            client.is_connected = True
+            client.skip_updates = True
+            client.me = types.User(id=20, first_name="Bot", is_bot=True, username="CtrlBot")
+
+            async def parse(update, users, chats):
+                reply = (
+                    types.Message(
+                        id=10,
+                        chat=types.Chat(id=update.user_id, type=enums.ChatType.PRIVATE),
+                        document=update.reply_doc,
+                    )
+                    if update.reply_doc is not None
+                    else None
+                )
+                return types.Message(
+                    id=11,
+                    chat=types.Chat(id=update.user_id, type=enums.ChatType.PRIVATE),
+                    from_user=types.User(id=update.user_id, first_name="User"),
+                    text=update.text,
+                    caption=update.caption,
+                    document=update.doc,
+                    reply_to_message=reply,
+                    outgoing=False,
+                ), handlers.MessageHandler
+
+            client.dispatcher.update_parsers[SyntheticMsg] = parse
+            await client.dispatcher.start()
+            asyncio.create_task(feed_updates(client))
+            return client
+
+        async def stop(client):
+            client.is_connected = False
+            await client.dispatcher.stop()
+
+        async def fake_send_document(client, chat_id, document, caption="", **kwargs):
+            content = Path(document).read_bytes()
+            exported_docs.append((chat_id, kwargs.get("file_name"), content, caption))
+            backup_bytes_holder.append(content)
+            exported_event.set()
+
+        async def fake_download(client, message, file_name):
+            Path(file_name).write_bytes(backup_bytes_holder[0])
+            return file_name
+
+        def record_text(chat_id, text):
+            sends.append((chat_id, text))
+            if sum(1 for _, t in sends if "Restored" in t) >= 2:
+                done.set()
+
+        async def fake_send(client, chat_id, text, **kwargs):
+            record_text(chat_id, text)
+
+        async def fake_send_photo(client, chat_id, photo, caption="", **kwargs):
+            from types import SimpleNamespace
+
+            record_text(chat_id, caption)
+            return SimpleNamespace(photo=SimpleNamespace(file_id="b1"))
+
+        async def fake_idle():
+            await asyncio.wait_for(done.wait(), timeout=5)
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(str(Path(directory) / "queue.sqlite"))
+            store.set("admins", [99])
+            store.set("bots", {"corningbot": [111, -1001234567892]})
+            store.set("selected", "corningbot")
+            store.set(
+                "routes",
+                {
+                    "sources": [-1001234567890],
+                    "dest": -1001234567891,
+                    "bindings": {"corningbot": [111, -1001234567892]},
+                    "position": "after",
+                },
+            )
+            store.set("watermark", {"enabled": True, "text": "@FreeDish1", "position": "bottom-right"})
+            store.set("paused", True)
+            store.sql.close()
+            env = {
+                "API_ID": "123",
+                "API_HASH": "synthetic",
+                "BOT_TOKEN": "synthetic",
+                "OWNER_ID": "1",
+                "DATA_DIR": directory,
+            }
+            with (
+                patch.dict(os.environ, env, clear=True),
+                patch.object(Client, "start", start),
+                patch.object(Client, "stop", stop),
+                patch.object(Client, "send_message", fake_send),
+                patch.object(Client, "send_photo", fake_send_photo),
+                patch.object(Client, "send_document", fake_send_document),
+                patch.object(Client, "download_media", fake_download),
+                patch.object(app, "idle", fake_idle),
+            ):
+                await app.main()
+
+        self.assertTrue(any(uid == 99 and "owner only" in txt for uid, txt in sends))
+        self.assertEqual(len(exported_docs), 1)
+        self.assertEqual(exported_docs[0][0], 1)
+        self.assertTrue(exported_docs[0][1].endswith(".json"))
+        self.assertIn("No tokens", exported_docs[0][3])
+        self.assertEqual(sum(1 for uid, t in sends if uid == 1 and "Restored" in t), 2)
+

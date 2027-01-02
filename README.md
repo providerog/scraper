@@ -81,6 +81,8 @@ Keep `.env` and `data/` out of Git.
 - `/login cancel` — stop an unfinished login
 - `/logout` — disconnect and remove saved local session
 - `/admin` | `/admin list` | `/admin add USER_ID` | `/admin remove USER_ID` | `/admin clear`
+- `/backup` — export a non-secret `.json` config backup directly to Telegram (routes, bots, schedule, watermark, watch, mode, caption, admins — no tokens, API keys, or user session)
+- `/restore` — reply to a `.json` backup file with `/restore` (or upload it with caption `/restore`) to validate and atomically restore config on a fresh VPS
 - `/update` | `/update check` | `/update status` | `/update cancel` — pull latest commits from GitHub and rebuild/restart directly from Telegram (no VPS SSH needed; skips rebuild if already up to date)
 
 ## Validation
